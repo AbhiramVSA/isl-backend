@@ -204,7 +204,7 @@ class ReportVideoOut(BaseModel):
 
 class ReporterDetails(BaseModel):
     name: str
-    email: EmailStr
+    email: str  # mobile identifier: email, phone or ID
     phone: str | None
     joined_at: datetime
     last_login_at: datetime | None

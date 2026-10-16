@@ -39,6 +39,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
 
+[tool.uv]
+# Rebuild the installed app when its source changes, not only pyproject.toml;
+# otherwise cached builds (e.g. on Railway) ship stale code.
+cache-keys = [{ file = "pyproject.toml" }, { file = "app/**/*.py" }]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

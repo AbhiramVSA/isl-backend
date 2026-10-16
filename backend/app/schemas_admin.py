@@ -143,7 +143,7 @@ class ReporterOut(BaseModel):
     id: int
     account_id: int
     name: str
-    email: EmailStr
+    email: str  # mobile identifier: email, phone or ID
     phone: str | None
     status: AccountStatus
     created_at: datetime
