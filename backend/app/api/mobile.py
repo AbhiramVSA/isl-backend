@@ -45,6 +45,7 @@ from app.models import (
     Report,
     ReportHistory,
     Role,
+    StreamSession,
     User,
 )
 from app.schemas_mobile import (
@@ -68,8 +69,11 @@ from app.services.mobile_reports import (
 )
 from app.services.realtime import realtime_hub
 from app.services.routing_service import haversine_km, routing_service
+from app.api.reports import add_location
+from app.api.streams import record_video, start_video, stop_video
+from app.schemas import LocationCreate, LocationOut, StreamState
 from app.services.stream_media import link_stream
-from app.services.transcription import model_ready, transcribe_video
+from app.services.transcription import model_status, transcribe_video
 
 router = APIRouter(tags=["Equal mobile app"])
 
@@ -98,12 +102,8 @@ async def health() -> HealthResponse:
     service is up — it is the only warning a caller gets before they start
     signing at a camera.
     """
-    ready = model_ready()
-    return HealthResponse(
-        status="ok",
-        model_loaded=ready,
-        model_error=None if ready else "The sign transcription model is not installed.",
-    )
+    ready, reason = await model_status()
+    return HealthResponse(status="ok", model_loaded=ready, model_error=reason)
 
 
 # --- recognition ------------------------------------------------------------
@@ -531,6 +531,95 @@ async def get_report(
     """How the caller watches an officer pick their report up."""
     report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
     return to_app_report(report)
+
+
+# --- after filing: location and live video ---------------------------------
+#
+# The console's /api/v1 routes do this for the web reporter. These are the same
+# handlers behind the app's own ids, so rules, history and audit stay identical.
+
+
+@router.post(
+    "/api/v1/reports/{report_id}/location",
+    response_model=LocationOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Send the caller's current position",
+)
+async def update_location(
+    report_id: str,
+    payload: LocationCreate,
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+):
+    report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
+    return await add_location(report.public_id, payload, principal, db)
+
+
+def _aware(moment: datetime | None) -> datetime | None:
+    # SQLite hands back naive datetimes even for timezone-aware columns.
+    if moment is None or moment.tzinfo:
+        return moment
+    return moment.replace(tzinfo=UTC)
+
+
+@router.get(
+    "/api/v1/reports/{report_id}/live",
+    response_model=StreamState,
+    summary="Whether a responder is asking to see the caller live",
+)
+async def live_status(
+    report_id: str,
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> StreamState:
+    """`requested` is true only while a request is unanswered — not once the caller
+    has gone live, and not for a request older than their last broadcast."""
+    report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
+    session = await db.scalar(select(StreamSession).where(StreamSession.report_id == report.id))
+    if session is None:
+        return StreamState(available=True, active=False, requested=False)
+    asked, stopped = _aware(session.requested_at), _aware(session.stopped_at)
+    pending = bool(asked) and not session.active and (stopped is None or asked > stopped)
+    return StreamState(
+        available=True,
+        active=session.active,
+        requested=pending,
+        recording=bool(session.active and session.egress_id),
+    )
+
+
+@router.post(
+    "/api/v1/reports/{report_id}/live/start",
+    response_model=StreamState,
+    summary="Go live after the caller agrees",
+)
+async def live_start(
+    report_id: str,
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> StreamState:
+    """Returns the LiveKit address and a publish token, and starts the server
+    recording so the responder's evidence does not depend on anyone pressing record."""
+    report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
+    if report.status.value in {"RESOLVED", "CANCELLED"}:
+        raise HTTPException(status_code=409, detail="This report is no longer active.")
+    started = await start_video(report.public_id, principal, db)
+    recorded = await record_video(report.public_id, principal, db)
+    return started.model_copy(update={"recording": recorded.recording})
+
+
+@router.post(
+    "/api/v1/reports/{report_id}/live/stop",
+    response_model=StreamState,
+    summary="End the caller's live video",
+)
+async def live_stop(
+    report_id: str,
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> StreamState:
+    report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
+    return await stop_video(report.public_id, principal, db)
 
 
 # --- stations ---------------------------------------------------------------

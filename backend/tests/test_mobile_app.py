@@ -391,3 +391,126 @@ async def test_the_consoles_own_routes_are_untouched(client):
 
     console_health = await client.get("/health")
     assert console_health.json() == {"status": "ok"}
+
+
+class _FakeHealthClient:
+    """Stands in for httpx.AsyncClient when /app/health asks the recognition service."""
+
+    body: object = None
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def get(self, url):
+        import httpx
+
+        if isinstance(self.body, Exception):
+            raise self.body
+        return httpx.Response(200, json=self.body, request=httpx.Request("GET", url))
+
+
+async def test_health_is_not_ready_when_the_recogniser_is_down(client, monkeypatch):
+    import httpx
+
+    from app.services import transcription
+
+    monkeypatch.setattr(transcription, "_status_cache", None)
+    monkeypatch.setattr(_FakeHealthClient, "body", httpx.ConnectError("refused"))
+    monkeypatch.setattr(transcription.httpx, "AsyncClient", _FakeHealthClient)
+
+    body = (await client.get("/app/health")).json()
+
+    assert body["model_loaded"] is False
+    assert body["model_error"]
+
+
+async def test_health_is_ready_when_a_model_is_loaded(client, monkeypatch):
+    from app.services import transcription
+
+    monkeypatch.setattr(transcription, "_status_cache", None)
+    monkeypatch.setattr(
+        _FakeHealthClient, "body", {"status": "ok", "models": {"hwgat": {"loaded": True}}}
+    )
+    monkeypatch.setattr(transcription.httpx, "AsyncClient", _FakeHealthClient)
+
+    body = (await client.get("/app/health")).json()
+
+    assert body == {"status": "ok", "model_loaded": True, "model_error": None}
+
+
+async def _filed_with_officer(client, db):
+    from test_workflow import make_officers, officer_login
+
+    from app.main import rate_windows
+
+    # Earlier tests spend the per-minute auth budget; registration would be refused.
+    rate_windows.clear()
+    await make_officers(db)
+    caller = await sign_in(client)
+    filed = await client.post(
+        f"{BASE}/reports",
+        json={**SUBMISSION, "latitude": 16.506, "longitude": 80.648},
+        headers=auth(caller),
+    )
+    assert filed.status_code == 201, filed.text
+    officer = await officer_login(client)
+    return caller, officer, filed.json()["id"]
+
+
+async def test_caller_location_updates_reach_the_console(client, db):
+    caller, officer, report_id = await _filed_with_officer(client, db)
+
+    sent = await client.post(
+        f"{BASE}/reports/{report_id}/location",
+        json={"latitude": 16.51, "longitude": 80.65, "accuracy": 9},
+        headers=auth(caller),
+    )
+    assert sent.status_code == 201, sent.text
+
+    public_id = (await db.scalar(select(Report))).public_id
+    seen = await client.get(f"/api/v1/officer/reports/{public_id}/location", headers=auth(officer))
+    assert seen.status_code == 200, seen.text
+    assert seen.json()["latitude"] == 16.51
+
+
+async def test_an_officers_live_request_reaches_the_app_and_clears_once_answered(client, db):
+    caller, officer, report_id = await _filed_with_officer(client, db)
+    public_id = (await db.scalar(select(Report))).public_id
+
+    quiet = (await client.get(f"{BASE}/reports/{report_id}/live", headers=auth(caller))).json()
+    assert quiet["requested"] is False
+
+    asked = await client.post(
+        f"/api/v1/officer/reports/{public_id}/stream/request", headers=auth(officer)
+    )
+    assert asked.status_code == 200, asked.text
+    pending = (await client.get(f"{BASE}/reports/{report_id}/live", headers=auth(caller))).json()
+    assert pending["requested"] is True and pending["active"] is False
+
+    started = await client.post(f"{BASE}/reports/{report_id}/live/start", headers=auth(caller))
+    assert started.status_code == 200, started.text
+    assert started.json()["active"] is True
+    assert started.json()["viewer_url"] and started.json()["access_token"]
+
+    live = (await client.get(f"{BASE}/reports/{report_id}/live", headers=auth(caller))).json()
+    assert live == {**live, "active": True, "requested": False}
+
+    stopped = await client.post(f"{BASE}/reports/{report_id}/live/stop", headers=auth(caller))
+    assert stopped.status_code == 200, stopped.text
+    after = (await client.get(f"{BASE}/reports/{report_id}/live", headers=auth(caller))).json()
+    assert after["active"] is False and after["requested"] is False
+
+
+async def test_another_caller_cannot_go_live_on_someone_elses_report(client, db):
+    _caller, _officer, report_id = await _filed_with_officer(client, db)
+    stranger = await sign_in(client, identifier="+919000000000")
+
+    response = await client.post(f"{BASE}/reports/{report_id}/live/start", headers=auth(stranger))
+
+    assert response.status_code == 404
