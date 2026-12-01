@@ -193,9 +193,7 @@ async def list_reports(
         ).all()
     )
     outputs = await report_outputs_with_transcripts(db, rows)
-    items = [
-        AdminReportOut(**output.model_dump()) for output in outputs
-    ]
+    items = [AdminReportOut(**output.model_dump()) for output in outputs]
     return Page(items=items, page=page, page_size=page_size, total=total)
 
 
@@ -277,7 +275,10 @@ async def load_in_scope(db: AsyncSession, principal: Principal, public_id: str) 
 
 async def broadcast(report: Report) -> None:
     event = {"type": "report.updated", "report_id": report.public_id, "status": report.status.value}
-    await realtime_hub.office_event(report.office_id, event)
+    # The officer's console alerts them when someone else gives them a report.
+    await realtime_hub.office_event(
+        report.office_id, {**event, "assigned_officer_id": report.assigned_officer_id}
+    )
     await realtime_hub.user_event(report.user_id, event)
 
 
@@ -498,8 +499,13 @@ async def assignable_officers(
             name=row.name,
             active=loads.get(row.id, (0, 0))[0],
             resolved=loads.get(row.id, (0, 0))[1],
+            duty_status=row.duty_status,
         )
-        for row in rows
+        # On-duty officers first, then the least loaded.
+        for row in sorted(
+            rows,
+            key=lambda r: (r.duty_status != "on_duty", loads.get(r.id, (0, 0))[0], r.name),
+        )
     ]
 
 
@@ -721,6 +727,18 @@ async def analytics(
     for r in reports:
         if r.assigned_officer_id:
             by_officer[r.assigned_officer_id].append(r)
+    # First officer message per report: how long a caller waited for a written answer.
+    first_reply: dict[int, datetime] = {}
+    if reports:
+        replies = await db.execute(
+            select(ReportHistory.report_id, func.min(ReportHistory.created_at))
+            .where(
+                ReportHistory.report_id.in_([r.id for r in reports]),
+                ReportHistory.event == "MESSAGE_TO_CALLER",
+            )
+            .group_by(ReportHistory.report_id)
+        )
+        first_reply = dict(replies.all())
     officer_stats = sorted(
         (
             OfficerStat(
@@ -728,12 +746,36 @@ async def analytics(
                 name=rows[0].assigned_officer.name if rows[0].assigned_officer else "Unknown",
                 active=sum(r.status not in CLOSED for r in rows),
                 resolved=sum(r.status == ReportStatus.RESOLVED for r in rows),
+                duty_status=rows[0].assigned_officer.duty_status
+                if rows[0].assigned_officer
+                else None,
+                avg_pickup_minutes=average(
+                    [
+                        m
+                        for r in rows
+                        if (m := minutes_between(r.created_at, r.acknowledged_at)) is not None
+                    ]
+                ),
+                avg_arrival_minutes=average(
+                    [
+                        m
+                        for r in rows
+                        if (m := minutes_between(r.created_at, r.arrived_at)) is not None
+                    ]
+                ),
+                avg_first_reply_minutes=average(
+                    [
+                        m
+                        for r in rows
+                        if (m := minutes_between(r.created_at, first_reply.get(r.id))) is not None
+                    ]
+                ),
             )
             for officer_id, rows in by_officer.items()
         ),
         key=lambda item: item.active + item.resolved,
         reverse=True,
-    )[:10]
+    )[:25]
 
     return Analytics(
         days=days,

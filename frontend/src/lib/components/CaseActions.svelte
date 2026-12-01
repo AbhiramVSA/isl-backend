@@ -81,7 +81,7 @@
       {#each candidates as officer (officer.officer_id)}
         <label class="option" class:current={report.assigned_officer?.id === officer.officer_id}>
           <input type="radio" name="officer" value={officer.officer_id} bind:group={choice} />
-          <span class="who"><strong>{officer.name}</strong><small>{report.assigned_officer?.id === officer.officer_id ? 'Currently assigned · ' : ''}{officer.active} active · {officer.resolved} resolved</small></span>
+          <span class="who"><strong>{officer.name}</strong><small>{report.assigned_officer?.id === officer.officer_id ? 'Currently assigned · ' : ''}<span class="duty-tag {officer.duty_status ?? ''}">{officer.duty_status === 'break' ? 'On break' : officer.duty_status === 'off_duty' ? 'Off duty' : 'On duty'}</span> · {officer.active} active · {officer.resolved} resolved</small></span>
           <span class="load" class:busy={officer.active >= 3} title="Active reports">{officer.active}</span>
         </label>
       {:else}
@@ -130,6 +130,7 @@
 </Modal>
 
 <style>
+  .duty-tag{font-weight:800;color:#176247}.duty-tag.break{color:#8a5100}.duty-tag.off_duty{color:var(--muted)}
   .case-actions{display:flex;gap:.4rem;flex-wrap:wrap}.case-actions.compact{gap:.1rem;justify-content:flex-end;flex-wrap:nowrap}
   .stack{display:grid;gap:1rem}
   .options{display:grid;gap:.4rem;max-height:46vh;overflow:auto}
@@ -145,5 +146,5 @@
   .seg{display:flex;justify-content:center;padding:.6rem;font-weight:700;cursor:pointer;border-right:1px solid var(--line)}.seg:last-child{border-right:0}
   .seg input{position:absolute;opacity:0;pointer-events:none}
   .seg:has(input:focus-visible){box-shadow:inset var(--focus)}
-  .seg.on.critical{background:var(--red);color:#fff}.seg.on.high{background:var(--amber);color:#fff}.seg.on.normal{background:var(--blue);color:#fff}
+  .seg.on.critical{background:var(--red);color:#fff}.seg.on.high{background:#8a5100;color:#fff}.seg.on.normal{background:var(--blue);color:#fff}
 </style>

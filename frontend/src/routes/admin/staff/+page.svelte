@@ -190,7 +190,7 @@
     </label>
     {#if !editing}
       <div class="field full">Temporary password
-        <div class="password-row"><input class="input mono" bind:value={form.password} required minlength="10" /><button type="button" class="button secondary small" onclick={() => form.password = temporaryPassword()}><Icon name="refresh" size={15} />New</button><button type="button" class="button secondary small" onclick={() => copy(form.password)}>Copy</button></div>
+        <div class="password-row"><input class="input mono" aria-label="Temporary password" bind:value={form.password} required minlength="10" /><button type="button" class="button secondary small" onclick={() => form.password = temporaryPassword()}><Icon name="refresh" size={15} />New</button><button type="button" class="button secondary small" onclick={() => copy(form.password)}>Copy</button></div>
         <small>Share this through a secure channel. They can change it from their profile.</small>
       </div>
     {/if}
@@ -217,7 +217,7 @@
 
 <Modal bind:open={resetOpen} size="sm" title={`Reset password for ${resetTarget?.name ?? ''}`} description={resetDone ? 'Done. They have been signed out of other devices.' : 'Their current password stops working and other devices are signed out.'}>
   <div class="field">New temporary password
-    <div class="password-row"><input class="input mono" bind:value={newPassword} readonly={resetDone} minlength="10" /><button type="button" class="button secondary small" onclick={() => copy(newPassword)}>Copy</button></div>
+    <div class="password-row"><input class="input mono" aria-label="New temporary password" bind:value={newPassword} readonly={resetDone} minlength="10" /><button type="button" class="button secondary small" onclick={() => copy(newPassword)}>Copy</button></div>
   </div>
   {#snippet footer()}
     {#if resetDone}<button class="button" onclick={() => resetOpen = false}>Done</button>
@@ -233,7 +233,7 @@
         {#each permissionGroups as group (group.label)}
           <tr class="group"><td colspan={roles.length + 1}>{group.label}</td></tr>
           {#each group.items as permission (permission.key)}
-            <tr><td>{permission.label}</td>{#each roles as role (role.role)}<td class="cell">{#if role.permissions.includes(permission.key)}<Icon name="check" size={16} label="Allowed" />{:else}<span class="no" aria-label="Not allowed">—</span>{/if}</td>{/each}</tr>
+            <tr><td>{permission.label}</td>{#each roles as role (role.role)}<td class="cell">{#if role.permissions.includes(permission.key)}<Icon name="check" size={16} label="Allowed" />{:else}<span class="no" aria-hidden="true">—</span><span class="sr-only">Not allowed</span>{/if}</td>{/each}</tr>
           {/each}
         {/each}
       </tbody>
@@ -249,6 +249,6 @@
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.02em}
   .matrix-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:8px}
   .matrix td.cell{text-align:center;color:var(--green)}.matrix th{text-align:center}.matrix th:first-child{text-align:left}
-  .matrix .no{color:#b5c0c4}.matrix tr.group td{background:var(--surface-2);font-weight:800;font-size:.72rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  .matrix .no{color:var(--muted)}.matrix tr.group td{background:var(--surface-2);font-weight:800;font-size:.72rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
   .role-notes{margin:1rem 0 0;padding-left:1.1rem;display:grid;gap:.35rem;color:var(--ink-2);font-size:.88rem;line-height:1.45}
 </style>

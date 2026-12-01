@@ -5,7 +5,7 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/app/.venv
 COPY pyproject.toml uv.lock ./
 COPY app ./app
-RUN --mount=type=cache,id=s/1ff59714-2a5c-4aed-a6bc-46fce3b6a87f-/root/.cache/uv,target=/root/.cache/uv \
+RUN --mount=type=cache,id=s/6ae7d0ad-0e2c-4185-8640-cb1ea95dca63-/root/.cache/uv,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-editable
 
 FROM python:3.12-slim-bookworm

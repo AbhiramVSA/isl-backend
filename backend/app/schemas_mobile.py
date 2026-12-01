@@ -129,8 +129,9 @@ class ReportSubmission(BaseModel):
     @field_validator("source")
     @classmethod
     def _known_source(cls, value: str) -> str:
-        if value not in {"sign_video", "chat"}:
-            raise ValueError("source must be 'sign_video' or 'chat'")
+        # quick_sos: one press (or a spoken "help help"), no camera — for blind callers.
+        if value not in {"sign_video", "chat", "quick_sos"}:
+            raise ValueError("source must be 'sign_video', 'chat' or 'quick_sos'")
         return value
 
     @field_validator("recommended_actions")
@@ -150,6 +151,15 @@ class ReportTimelineEntry(BaseModel):
     step: str
     label: str
     at: datetime
+
+
+class ResponderMessage(BaseModel):
+    """One message in the report's text conversation, either direction."""
+
+    text: str
+    sender: str
+    sent_at: datetime
+    from_caller: bool = False
 
 
 class ReportResponse(BaseModel):
@@ -180,6 +190,11 @@ class ReportResponse(BaseModel):
     office_name: str | None = None
     officer_name: str | None = None
     timeline: list[ReportTimelineEntry] = Field(default_factory=list)
+    # Text the responders sent the caller, oldest first. Only on the single-report read.
+    caller_safe: bool = False
+    photo_requested: bool = False
+    responder_distance_km: float | None = None
+    messages: list[ResponderMessage] = Field(default_factory=list)
 
 
 class ReportListResponse(BaseModel):

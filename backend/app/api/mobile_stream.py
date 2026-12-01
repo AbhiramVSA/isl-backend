@@ -31,6 +31,7 @@ from app.models import Account, AccountStatus, Role, StreamDraft, User
 from app.schemas_mobile import StreamDraftResponse
 from app.services.isl_stream import (
     ISL_DOWN_MESSAGE,
+    ISL_LOST_MESSAGE,
     DraftAccumulator,
     InboundThrottle,
     connect_isl,
@@ -342,6 +343,14 @@ async def _serve_stream(websocket: WebSocket, *, kind: str) -> None:
                     try:
                         raw = await isl.recv()
                     except Exception:
+                        # Say so: a blank draft alone reads as "couldn't read your signs".
+                        log.warning("stream %s: recogniser connection lost", stream_id)
+                        try:
+                            await websocket.send_json(
+                                {"type": "error", "message": ISL_LOST_MESSAGE, "recogniser": "lost"}
+                            )
+                        except (RuntimeError, WebSocketDisconnect):
+                            pass
                         return
                     last_activity = time.monotonic()
                     if isinstance(raw, (bytes, bytearray)):

@@ -217,6 +217,10 @@ class OfficerStat(BaseModel):
     name: str
     active: int
     resolved: int
+    duty_status: str | None = None
+    avg_pickup_minutes: float | None = None
+    avg_arrival_minutes: float | None = None
+    avg_first_reply_minutes: float | None = None
 
 
 class Analytics(BaseModel):

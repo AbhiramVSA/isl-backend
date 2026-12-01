@@ -32,9 +32,9 @@
     {#if error}<div class="error" role="alert">{error}</div>{/if}
     <form onsubmit={submit}>
       <label class="field">Email address<input type="email" bind:value={email} autocomplete="username" required /></label>
-      <label class="field">Password
-        <span class="password"><input type={reveal ? 'text' : 'password'} bind:value={password} autocomplete="current-password" required /><button type="button" class="button ghost small" onclick={() => reveal = !reveal} aria-pressed={reveal}>{reveal ? 'Hide' : 'Show'}</button></span>
-      </label>
+      <div class="field"><label for="password">Password</label>
+        <span class="password"><input id="password" type={reveal ? 'text' : 'password'} bind:value={password} autocomplete="current-password" required /><button type="button" class="button ghost small" onclick={() => reveal = !reveal} aria-pressed={reveal} aria-controls="password" aria-label="Show password">{reveal ? 'Hide' : 'Show'}</button></span>
+      </div>
       <button class="button" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
     </form>
     <p class="help">Forgotten your password? Your office admin or a super admin can reset it.</p>

@@ -7,7 +7,9 @@
   import { auth } from '$lib/auth.svelte';
   import { loadProfile } from '$lib/api/client';
   import { signOut } from '$lib/session';
-  import { connection } from '$lib/realtime.svelte';
+  import { connection, sosAlerts } from '$lib/realtime.svelte';
+  import { duty, dutyLabel, type DutyStatus } from '$lib/officer.svelte';
+  import { toast } from '$lib/toast.svelte';
   import Icon, { type IconName } from '$lib/components/Icon.svelte';
   import Toaster from '$lib/components/Toaster.svelte';
   import type { Permission } from '$lib/types';
@@ -25,7 +27,9 @@
       { href: '/dashboard', label: 'Overview', icon: 'overview', show: ['reports.view'], exact: true },
       { href: '/reports', label: 'Report queue', icon: 'queue', show: ['reports.view'] },
       { href: '/map', label: 'Live map', icon: 'map', show: ['reports.view'], exact: true },
-      { href: '/history', label: 'History', icon: 'history', show: ['reports.view'], exact: true }
+      { href: '/history', label: 'History', icon: 'history', show: ['reports.view'], exact: true },
+      { href: '/field', label: 'Field view', icon: 'field', show: ['reports.respond'], exact: true },
+      { href: '/phrases', label: 'Phrase cards', icon: 'cards', show: ['reports.respond'], exact: true }
     ] },
     { label: 'Management', items: [
       { href: '/admin/reports', label: 'Case management', icon: 'cases', show: ['reports.assign', 'reports.override', 'reports.export'] },
@@ -43,6 +47,7 @@
   );
   const mobileItems: NavItem[] = [
     { href: '/dashboard', label: 'Overview', icon: 'overview', show: [], exact: true },
+    { href: '/field', label: 'My cases', icon: 'field', show: [], exact: true },
     { href: '/reports', label: 'Queue', icon: 'queue', show: [] },
     { href: '/map', label: 'Map', icon: 'map', show: [], exact: true },
     { href: '/profile', label: 'Profile', icon: 'user', show: [], exact: true }
@@ -53,9 +58,22 @@
   }
   const initials = $derived((auth.name ?? 'E').split(/\s+/).map((part) => part[0]).slice(0, 2).join('').toUpperCase());
 
-  afterNavigate(() => { menuOpen = false; });
+  afterNavigate(() => { menuOpen = false; if (page.url.pathname === '/dashboard' || page.url.pathname === '/reports') sosAlerts.seen(); });
+  // Looking at the queue counts as having seen what arrived.
+  $effect(() => {
+    const onQueue = page.url.pathname === '/dashboard' || page.url.pathname === '/reports';
+    const clear = () => { if (onQueue && !document.hidden) sosAlerts.seen(); };
+    addEventListener('focus', clear); document.addEventListener('visibilitychange', clear);
+    return () => { removeEventListener('focus', clear); document.removeEventListener('visibilitychange', clear); };
+  });
   // Connect live updates whenever there is a session — including right after signing in.
   $effect(() => { if (auth.accessToken && !publicPage) untrack(() => connection.connect()); });
+  $effect(() => { if (auth.accessToken && !publicPage && auth.can('reports.respond')) untrack(() => duty.load()); });
+  async function changeDuty(event: Event) {
+    const value = (event.currentTarget as HTMLSelectElement).value as DutyStatus;
+    try { await duty.set(value); toast.success(`You are now ${dutyLabel[value].toLowerCase()}.`); }
+    catch { toast.error('Duty status could not be changed.'); }
+  }
 
   onMount(() => {
     online = navigator.onLine;
@@ -99,7 +117,7 @@
   }
 </script>
 
-<svelte:head><title>Equal Responder Console</title><meta name="description" content="Equal — emergency response for Deaf and non-speaking people" /></svelte:head>
+<svelte:head><title>{sosAlerts.unseen ? `(${sosAlerts.unseen}) New SOS · ` : ''}Equal Responder Console</title><meta name="description" content="Equal — emergency response for Deaf and non-speaking people" /></svelte:head>
 {#if !online}<div class="connection-banner offline" role="status">Offline — showing previously loaded information</div>{:else if auth.accessToken && connection.lost && !publicPage}<div class="connection-banner" role="status">Live updates paused. Reconnecting…</div>{/if}
 {#if updateReady}<button class="update-banner" onclick={applyUpdate}>A newer version is ready. Tap to update.</button>{/if}
 <Toaster />
@@ -120,13 +138,19 @@
           <div class="nav-group">
             <span>{group.label}</span>
             {#each group.items as item (item.href)}
-              <a href={item.href} class:active={active(item)} aria-current={active(item) ? 'page' : undefined}><Icon name={item.icon} />{item.label}</a>
+              <a href={item.href} class:active={active(item)} aria-current={active(item) ? 'page' : undefined}><Icon name={item.icon} />{item.label}{#if item.href === '/reports' && sosAlerts.unseen}<span class="count" aria-label={`${sosAlerts.unseen} new`}>{sosAlerts.unseen}</span>{/if}</a>
             {/each}
           </div>
         {/each}
       </nav>
       <div class="user-card">
         <a class="who" href="/profile"><span class="avatar">{initials}</span><div><strong>{auth.name ?? 'Signed in'}</strong><small>{auth.roleLabel}{auth.office ? ` · ${auth.office}` : ''}</small></div></a>
+        {#if duty.status}
+          <label class="duty"><span class="dot {duty.status}" aria-hidden="true"></span><span class="sr-only">Duty status</span>
+            <select value={duty.status} onchange={changeDuty}>{#each Object.entries(dutyLabel) as [value, label] (value)}<option {value}>{label}</option>{/each}</select>
+          </label>
+        {/if}
+        <button class="signout" onclick={() => sosAlerts.toggleMute()} aria-pressed={!sosAlerts.muted}><Icon name={sosAlerts.muted ? 'bell-off' : 'bell'} size={16} />{sosAlerts.muted ? 'SOS sound off' : 'SOS sound on'}</button>
         <button class="signout" onclick={signOut}><Icon name="logout" size={16} />Sign out</button>
       </div>
     </aside>

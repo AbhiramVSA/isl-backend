@@ -13,6 +13,8 @@ from. What differs is the dialect — see `app/services/mobile_reports.py`.
 from __future__ import annotations
 
 import re
+import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -23,16 +25,20 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     Response,
     UploadFile,
     status,
 )
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.reports import add_location
+from app.api.streams import record_video, start_video, stop_video
 from app.core.config import settings
 from app.core.security import create_token, hash_password, verify_password
 from app.db import get_db
@@ -44,10 +50,12 @@ from app.models import (
     Office,
     Report,
     ReportHistory,
+    ReportStatus,
     Role,
     StreamSession,
     User,
 )
+from app.schemas import LocationCreate, LocationOut, SafetyProfile, StreamState
 from app.schemas_mobile import (
     HealthResponse,
     LoginRequest,
@@ -58,20 +66,20 @@ from app.schemas_mobile import (
     ReportListResponse,
     ReportResponse,
     ReportSubmission,
+    ResponderMessage,
     StationListResponse,
     StationResponse,
 )
 from app.services.geocoding import geocode_report
+from app.services.face_auth import FaceError, FaceUnavailable, face_matcher
 from app.services.mobile_reports import (
     PRIORITY_BY_SEVERITY,
     new_reference_code,
     to_app_report,
+    utc,
 )
 from app.services.realtime import realtime_hub
 from app.services.routing_service import haversine_km, routing_service
-from app.api.reports import add_location
-from app.api.streams import record_video, start_video, stop_video
-from app.schemas import LocationCreate, LocationOut, StreamState
 from app.services.stream_media import link_stream
 from app.services.transcription import model_status, transcribe_video
 
@@ -158,6 +166,8 @@ async def predict(file: UploadFile = File(...)) -> PredictionResponse:
             # the app already handles; an error would lose the caller's clip.
             return PredictionResponse(label="Unknown", confidence=0.0)
         best = max(words, key=lambda word: word.get("confidence", 0.0))
+        if (best.get("confidence") or 0.0) < settings.predict_min_confidence:
+            return PredictionResponse(label="Unknown", confidence=best.get("confidence"))
         return PredictionResponse(
             label=best.get("word", "Unknown"),
             confidence=best.get("confidence"),
@@ -227,6 +237,31 @@ def _signed_in(account: Account, profile: User, identifier: str) -> LoginRespons
 
 
 REJECTED = "Those sign-in details weren't accepted."
+
+# Per-identifier lockout: the IP rate limit alone lets a 4-digit passcode or a face be
+# guessed from many addresses. Keyed on the identifier, so unknown ones lock the same way
+# and the lock says nothing about who has an account.
+# shortcut: in-process memory, resets on restart and is per worker; move to the DB or Redis
+# when the API runs more than one process.
+MAX_FAILURES = 5
+LOCK_SECONDS = 15 * 60
+_failures: dict[str, list[float]] = {}
+
+
+def _check_lock(identifier: str) -> None:
+    now = time.monotonic()
+    recent = [t for t in _failures.get(identifier, []) if t > now - LOCK_SECONDS]
+    _failures[identifier] = recent
+    if len(recent) >= MAX_FAILURES:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many tries. Wait 15 minutes, or call 112 in an emergency.",
+        )
+
+
+def _failed(identifier: str, detail: str = REJECTED) -> HTTPException:
+    _failures.setdefault(identifier, []).append(time.monotonic())
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
 
 
 @router.post(
@@ -316,6 +351,8 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> Lo
             detail="Enter your passcode to continue.",
         )
 
+    key = normalize_identifier(payload.identifier)
+    _check_lock(key)
     account = await _account_for(db, payload.identifier)
     # An officer account signing in through the app would get a token the
     # console's own endpoints would then honour, so only USER accounts qualify.
@@ -324,7 +361,8 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> Lo
         or account.role != Role.USER
         or not verify_password(payload.passcode, account.password_hash)
     ):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=REJECTED)
+        raise _failed(key)
+    _failures.pop(key, None)
     if account.status != AccountStatus.ACTIVE:
         # Blocked from the console's Reporters page.
         raise HTTPException(
@@ -353,6 +391,142 @@ async def me(principal: Principal = Depends(require_user)) -> MobileUser:
     )
 
 
+# --- safety profile ---------------------------------------------------------
+
+
+@router.get(
+    "/api/v1/me/profile", response_model=SafetyProfile, summary="The caller's safety profile"
+)
+async def get_profile(principal: Principal = Depends(require_user)) -> SafetyProfile:
+    return SafetyProfile.model_validate(principal.user.safety_profile or {})  # type: ignore[union-attr]
+
+
+@router.put("/api/v1/me/profile", response_model=SafetyProfile, summary="Save the safety profile")
+async def save_profile(
+    payload: SafetyProfile,
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> SafetyProfile:
+    """Shown to the officer handling any of this caller's reports."""
+    principal.user.safety_profile = payload.model_dump()  # type: ignore[union-attr]
+    db.add(principal.user)
+    await db.commit()
+    return payload
+
+
+# --- face sign-in -----------------------------------------------------------
+
+MAX_FACE_BYTES = 5 * 1024 * 1024
+
+
+# One answer for unknown account, no face enrolled, unreadable photo and no match, so the
+# endpoint cannot be used to learn who has an account or a face.
+FACE_REJECTED = "That face wasn't accepted. Use your passcode."
+
+
+def _matcher():
+    try:
+        return face_matcher()
+    except FaceUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+async def _face_bytes(photo: UploadFile) -> bytes:
+    data = await photo.read(MAX_FACE_BYTES + 1)
+    if len(data) > MAX_FACE_BYTES or not (photo.content_type or "").startswith("image/"):
+        raise HTTPException(status_code=400, detail="Send one JPEG or PNG photo under 5 MB.")
+    return data
+
+
+@router.get("/api/v1/auth/face", summary="Whether this account has face sign-in")
+async def face_status(principal: Principal = Depends(require_user)) -> dict[str, bool]:
+    return {"enrolled": principal.account.face_id is not None}
+
+
+@router.post("/api/v1/auth/face", summary="Register this caller's face for sign-in")
+async def face_enroll(
+    photo: UploadFile = File(...),
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, bool]:
+    image = await _face_bytes(photo)
+    matcher = _matcher()
+    try:
+        face_id = await matcher.enroll(principal.account.id, image)
+    except FaceError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    previous = principal.account.face_id
+    principal.account.face_id = face_id
+    db.add(
+        AuditLog(
+            actor_type="USER",
+            actor_id=principal.account.id,
+            action="FACE_ENROLLED",
+            target_type="ACCOUNT",
+            target_id=str(principal.account.id),
+        )
+    )
+    await db.commit()
+    # Only now: deleting first would leave the account pointing at no face if the commit failed.
+    if previous:
+        await matcher.forget(previous)
+    return {"enrolled": True}
+
+
+@router.delete("/api/v1/auth/face", status_code=204, summary="Remove face sign-in")
+async def face_remove(
+    principal: Principal = Depends(require_user), db: AsyncSession = Depends(get_db)
+) -> None:
+    if principal.account.face_id:
+        await _matcher().forget(principal.account.face_id)
+        principal.account.face_id = None
+        await db.commit()
+
+
+@router.post("/api/v1/auth/face/login", response_model=LoginResponse, summary="Sign in by face")
+async def face_login(
+    identifier: str = Form(...),
+    photo: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+) -> LoginResponse:
+    """1:1 check against the face enrolled on `identifier`; the phone remembers which one."""
+    key = _require_identifier(identifier)
+    _check_lock(key)
+    image = await _face_bytes(photo)
+    account = await _account_for(db, identifier)
+    matcher = _matcher()
+    if account is None or account.role != Role.USER or not account.face_id:
+        raise _failed(key, FACE_REJECTED)
+    try:
+        ok = await matcher.matches(account.id, account.face_id, image)
+    except FaceError:
+        ok = False
+    if not ok:
+        raise _failed(key, FACE_REJECTED)
+    _failures.pop(key, None)
+    if account.status != AccountStatus.ACTIVE:
+        raise HTTPException(
+            status_code=403, detail="This account has been suspended. Call 112 in an emergency."
+        )
+    profile = await db.scalar(select(User).where(User.account_id == account.id))
+    if profile is None:
+        profile = User(account_id=account.id, name=display_name_from(account.email))
+        db.add(profile)
+        await db.flush()
+    account.last_login_at = datetime.now(UTC)
+    db.add(
+        AuditLog(
+            actor_type="USER",
+            actor_id=account.id,
+            action="FACE_LOGIN",
+            target_type="ACCOUNT",
+            target_id=str(account.id),
+        )
+    )
+    await db.commit()
+    return _signed_in(account, profile, account.email)
+
+
 # --- reports ----------------------------------------------------------------
 
 
@@ -361,6 +535,77 @@ async def me(principal: Principal = Depends(require_user)) -> MobileUser:
 WITH_NAMES = select(Report).options(
     selectinload(Report.office), selectinload(Report.assigned_officer)
 )
+
+
+def _responder_distance(report: Report) -> float | None:
+    """How far the assigned officer is, from the position their console last sent."""
+    officer = report.assigned_officer
+    if (
+        report.status != ReportStatus.RESPONDING
+        or not officer
+        or officer.last_latitude is None
+        or officer.last_longitude is None
+        or not officer.last_location_at
+        or datetime.now(UTC) - utc(officer.last_location_at) > timedelta(minutes=10)
+    ):
+        return None
+    # shortcut: measured to where the report was filed, not the caller's latest point.
+    km = haversine_km(
+        officer.last_latitude,
+        officer.last_longitude,
+        report.initial_latitude,
+        report.initial_longitude,
+    )
+    return round(km, 1)
+
+
+MAX_PHOTO_BYTES = 8 * 1024 * 1024
+
+
+@router.post(
+    "/api/v1/reports/{report_id}/photos",
+    status_code=status.HTTP_201_CREATED,
+    summary="Send responders a photo of the scene",
+)
+async def upload_photo(
+    report_id: str,
+    photo: UploadFile = File(...),
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
+    if report.status in {ReportStatus.RESOLVED, ReportStatus.CANCELLED}:
+        raise HTTPException(status_code=409, detail="This report is already closed.")
+    data = await photo.read(MAX_PHOTO_BYTES + 1)
+    # Trust the bytes, not the client's content type.
+    kind = (
+        "image/jpeg"
+        if data[:3] == b"\xff\xd8\xff"
+        else "image/png"
+        if data[:8] == b"\x89PNG\r\n\x1a\n"
+        else None
+    )
+    if len(data) > MAX_PHOTO_BYTES or kind is None:
+        raise HTTPException(status_code=400, detail="Send one JPEG or PNG photo under 8 MB.")
+    folder = settings.upload_dir / "photos"
+    folder.mkdir(parents=True, exist_ok=True)
+    key = f"{report.public_id}-{uuid.uuid4().hex}.{'jpg' if kind == 'image/jpeg' else 'png'}"
+    (folder / key).write_bytes(data)
+    db.add(
+        ReportHistory(
+            report_id=report.id,
+            actor_type="USER",
+            actor_id=principal.account.id,
+            event="PHOTO_ADDED",
+            new_status=report.status.value,
+            event_metadata={"key": key, "type": kind},
+        )
+    )
+    await db.commit()
+    await realtime_hub.office_event(
+        report.office_id, {"type": "report.photo", "report_id": report.public_id}
+    )
+    return {"status": "received"}
 
 
 async def _find(db: AsyncSession, report_id: str, user_id: int) -> Report:
@@ -530,7 +775,106 @@ async def get_report(
 ) -> ReportResponse:
     """How the caller watches an officer pick their report up."""
     report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
-    return to_app_report(report)
+    response = to_app_report(report)
+    rows = await db.scalars(
+        select(ReportHistory)
+        .where(
+            ReportHistory.report_id == report.id,
+            ReportHistory.event.in_(
+                [
+                    "MESSAGE_TO_CALLER",
+                    "MESSAGE_FROM_CALLER",
+                    "CALLER_SAFE",
+                    "PHOTO_REQUESTED",
+                    "PHOTO_ADDED",
+                ]
+            ),
+        )
+        .order_by(ReportHistory.created_at, ReportHistory.id)
+    )
+    rows = list(rows)
+    response.caller_safe = any(row.event == "CALLER_SAFE" for row in rows)
+    photo_events = [row.event for row in rows if row.event.startswith("PHOTO_")]
+    response.photo_requested = bool(photo_events) and photo_events[-1] == "PHOTO_REQUESTED"
+    response.responder_distance_km = _responder_distance(report)
+    rows = [row for row in rows if row.event.startswith("MESSAGE_")]
+    response.messages = [
+        ResponderMessage(
+            text=row.event_metadata.get("text", ""),
+            sender=row.event_metadata.get("officer", "Responder"),
+            sent_at=utc(row.created_at),
+            from_caller=row.event == "MESSAGE_FROM_CALLER",
+        )
+        for row in rows
+    ]
+    return response
+
+
+class CallerReply(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+
+
+@router.post(
+    "/api/v1/reports/{report_id}/messages",
+    status_code=status.HTTP_201_CREATED,
+    summary="Reply to the responders in writing",
+)
+async def reply_to_responders(
+    report_id: str,
+    payload: CallerReply,
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """The caller's half of the text conversation the console starts with /messages."""
+    report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
+    db.add(
+        ReportHistory(
+            report_id=report.id,
+            actor_type="USER",
+            actor_id=principal.account.id,
+            event="MESSAGE_FROM_CALLER",
+            new_status=report.status.value,
+            event_metadata={"text": payload.text.strip(), "officer": principal.user.name},  # type: ignore[union-attr]
+        )
+    )
+    await db.commit()
+    await realtime_hub.office_event(
+        report.office_id,
+        {"type": "report.reply", "report_id": report.public_id, "text": payload.text.strip()},
+    )
+    return {"status": "sent"}
+
+
+@router.post(
+    "/api/v1/reports/{report_id}/safe",
+    status_code=status.HTTP_201_CREATED,
+    summary="Tell responders the caller is safe now",
+)
+async def mark_safe(
+    report_id: str,
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """Flags the report; it stays open. An officer decides whether to close it, since a caller
+    under threat may be made to press this."""
+    report = await _find(db, report_id, principal.user.id)  # type: ignore[union-attr]
+    if report.status in {ReportStatus.RESOLVED, ReportStatus.CANCELLED}:
+        raise HTTPException(status_code=409, detail="This report is already closed.")
+    db.add(
+        ReportHistory(
+            report_id=report.id,
+            actor_type="USER",
+            actor_id=principal.account.id,
+            event="CALLER_SAFE",
+            new_status=report.status.value,
+            event_metadata={"officer": principal.user.name},  # type: ignore[union-attr]
+        )
+    )
+    await db.commit()
+    await realtime_hub.office_event(
+        report.office_id, {"type": "report.safe", "report_id": report.public_id}
+    )
+    return {"status": "noted"}
 
 
 # --- after filing: location and live video ---------------------------------

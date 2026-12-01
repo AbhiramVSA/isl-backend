@@ -299,3 +299,27 @@ async def test_full_house_is_turned_away(portal_client, monkeypatch):
 async def test_unknown_draft_is_404(client):
     response = await client.get("/app/api/v1/stream/doesnotexist/draft?token=x")
     assert response.status_code == 404
+
+
+async def test_recogniser_lost_midstream_says_so(portal_client, monkeypatch):
+    class DroppingIsl(FakeIsl):
+        async def recv(self):
+            msg = await self._queue.get()
+            if '"update"' in msg:
+                raise OSError("recogniser went away")
+            return msg
+
+    async def fake_connect(url, *, timeout, max_size=0):
+        return DroppingIsl()
+
+    monkeypatch.setattr(mobile_stream, "connect_isl", fake_connect)
+    with portal_client.websocket_connect("/app/api/v1/stream/video") as ws:
+        ws.receive_json()  # hello
+        ws.send_json(frame())
+        error = ws.receive_json()
+        assert error == {
+            "type": "error",
+            "message": isl_stream.ISL_LOST_MESSAGE,
+            "recogniser": "lost",
+        }
+        assert ws.receive_json()["type"] == "done"

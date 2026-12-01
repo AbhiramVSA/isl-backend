@@ -57,10 +57,10 @@
     {#if auth.can('reports.export')}<div class="page-actions"><button class="button secondary" onclick={exportCsv} disabled={exporting}><Icon name="download" size={16} />{exporting ? 'Preparing…' : 'Export CSV'}</button></div>{/if}
   </div>
 
-  <div class="tabs" role="tablist" aria-label="Report view">
-    <button role="tab" aria-selected={view === 'open'} class:active={view === 'open'} onclick={() => setView('open')}>Open</button>
-    <button role="tab" aria-selected={view === 'unassigned'} class:active={view === 'unassigned'} onclick={() => setView('unassigned')}>Unassigned</button>
-    <button role="tab" aria-selected={view === 'all'} class:active={view === 'all'} onclick={() => setView('all')}>All reports</button>
+  <div class="tabs" role="group" aria-label="Report view">
+    <button aria-pressed={view === 'open'} class:active={view === 'open'} onclick={() => setView('open')}>Open</button>
+    <button aria-pressed={view === 'unassigned'} class:active={view === 'unassigned'} onclick={() => setView('unassigned')}>Unassigned</button>
+    <button aria-pressed={view === 'all'} class:active={view === 'all'} onclick={() => setView('all')}>All reports</button>
   </div>
 
   <div class="toolbar" role="search">

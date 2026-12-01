@@ -1,0 +1,17 @@
+# Site blocks for /home/rocky/monitoring/Caddyfile on rocky@proxy.
+# 100.119.26.14 is the home server's Tailscale address.
+
+isl.pigeon.aster0.dev, isl.aster0.dev {
+	reverse_proxy 100.119.26.14:3000
+}
+
+islb.pigeon.aster0.dev, islb.aster0.dev {
+	request_body {
+		max_size 30MB
+	}
+	reverse_proxy 100.119.26.14:8000
+}
+
+livekit.pigeon.aster0.dev {
+	reverse_proxy 100.119.26.14:7880
+}

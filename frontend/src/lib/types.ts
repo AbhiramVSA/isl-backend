@@ -12,7 +12,7 @@ export interface Report {
   transcript_available: boolean;
   reference_code?: string | null; title?: string | null; severity?: string | null; situation_analysis?: string | null;
   recommended_actions?: string[] | null; transcript?: string | null; labels?: string[] | null; duration_ms?: number | null;
-  location_label?: string | null; reporter_name?: string | null; source?: string | null;
+  location_label?: string | null; reporter_name?: string | null; source?: string | null; awaiting_reply?: boolean; caller_safe?: boolean;
 }
 export interface LiveStream {
   stream_id: string; started_at: string; ended_at: string | null; live: boolean; duration_ms: number; frames: number;
@@ -50,7 +50,7 @@ export interface Reporter { id: number; account_id: number; name: string; email:
 export type AdminReport = Report;
 export interface AuditEntry { id: number; created_at: string; action: string; actor_type: string; actor_id: number | null; actor_name: string | null; actor_email: string | null; target_type: string; target_id: string | null; ip_address: string | null; metadata: Record<string, unknown> }
 export interface CountItem { key: string; label: string; count: number }
-export interface OfficerLoad { officer_id: number; name: string; active: number; resolved: number }
+export interface OfficerLoad { officer_id: number; name: string; active: number; resolved: number; duty_status?: string | null; avg_pickup_minutes?: number | null; avg_arrival_minutes?: number | null; avg_first_reply_minutes?: number | null }
 export interface Analytics {
   days: number; total: number; open: number; resolved: number; critical_open: number; unassigned_open: number;
   avg_acknowledge_minutes: number | null; avg_arrival_minutes: number | null; avg_resolution_minutes: number | null;

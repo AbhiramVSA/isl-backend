@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     isl_recognition_url: str = "http://isl:8000"
     isl_recognition_timeout_seconds: float = 180.0
     isl_recognition_poll_seconds: float = 0.5
+    # /predict answers "Unknown" below this, so a guess is never shown as a translation.
+    predict_min_confidence: float = 0.35
 
     # --- Equal mobile app live streaming --------------------------------------
     # The /app clip endpoint (POST /app/api/v1/predict) uploads a finished
@@ -78,6 +80,13 @@ class Settings(BaseSettings):
     google_maps_timeout_seconds: float = 1.5
     google_maps_retries: int = 1
     routing_shortlist_size: int = 5
+    # Face sign-in. Empty collection = mock matcher. boto3 reads AWS_ACCESS_KEY_ID /
+    # AWS_SECRET_ACCESS_KEY from the environment.
+    face_rekognition_collection: str = ""
+    face_rekognition_region: str = "ap-south-1"
+    face_match_threshold: float = 95.0
+    # The mock accepts any photo, so it must be asked for (local demos only).
+    face_allow_mock: bool = False
     auth_requests_per_minute: int = 30
     read_requests_per_minute: int = 1200
     write_requests_per_minute: int = 240

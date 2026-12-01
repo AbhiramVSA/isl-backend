@@ -1,8 +1,10 @@
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -31,6 +33,7 @@ from app.schemas import (
     ReportOut,
     ReportVideoOut,
     RouteOut,
+    SafetyProfile,
 )
 from app.services.google_maps import GoogleMapsError, LatLng, google_maps
 from app.services.realtime import realtime_hub
@@ -38,12 +41,31 @@ from app.services.recordings import recording_file
 from app.services.reports import (
     REPORT_LOAD,
     get_report,
+    history,
     report_outputs_with_transcripts,
     transition_report,
 )
 from app.services.routing_service import haversine_km
 
 router = APIRouter(prefix="/officer", tags=["Officer reports"])
+
+
+def _scoped(scope: str, principal: Principal):
+    """The reports this queue covers: the officer's offices, or every office when allowed."""
+    if scope == "all":
+        can_view_all = principal.global_scope or (
+            settings.environment == "development" and settings.development_global_officer_queue
+        )
+        if not can_view_all:
+            raise HTTPException(status_code=403, detail="Viewing every office is not enabled")
+        return select(Report)
+    # "My offices" is real membership, even when the development global
+    # queue widens what the principal may open. Global roles without a
+    # membership fall back to everything they can see.
+    office_ids = principal.member_office_ids or (
+        principal.office_ids if principal.global_scope else ()
+    )
+    return select(Report).where(Report.office_id.in_(office_ids))
 
 
 def authorize(report: Report, principal: Principal) -> None:
@@ -73,24 +95,13 @@ async def list_reports(
     office_id: int | None = None,
     assigned: Literal["me", "unassigned", "any"] = Query("any"),
     scope: Literal["office", "all"] = Query("office"),
+    open_only: bool = False,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> PaginatedReports:
-    if scope == "all":
-        can_view_all = principal.global_scope or (
-            settings.environment == "development" and settings.development_global_officer_queue
-        )
-        if not can_view_all:
-            raise HTTPException(status_code=403, detail="Viewing every office is not enabled")
-        query = select(Report)
-    else:
-        # "My offices" is real membership, even when the development global
-        # queue widens what the principal may open. Global roles without a
-        # membership fall back to everything they can see.
-        office_ids = principal.member_office_ids or (
-            principal.office_ids if principal.global_scope else ()
-        )
-        query = select(Report).where(Report.office_id.in_(office_ids))
+    query = _scoped(scope, principal)
+    if open_only:
+        query = query.where(Report.status.not_in([ReportStatus.RESOLVED, ReportStatus.CANCELLED]))
     if office_id is not None:
         if not principal.can_access_office(office_id):
             raise HTTPException(status_code=403, detail="You do not have access to this office")
@@ -111,6 +122,8 @@ async def list_reports(
         query = query.where(
             or_(
                 Report.category.ilike(term),
+                Report.title.ilike(term),
+                Report.reporter_name.ilike(term),
                 Report.description.ilike(term),
                 Report.reference_code.ilike(term),
                 Report.public_id.ilike(term),
@@ -187,6 +200,7 @@ async def reporter_details(
         active_reports=active,
         resolved_reports=resolved,
         reports=[ReportOut.model_validate(row) for row in rows],
+        profile=SafetyProfile.model_validate(user.safety_profile) if user.safety_profile else None,
     )
 
 
@@ -474,10 +488,219 @@ async def arrive(
     return await apply_action(public_id, "arrive", principal, db)
 
 
+class Resolution(BaseModel):
+    note: str = Field(default="", max_length=1000)
+
+
 @router.post("/reports/{public_id}/resolve", response_model=ReportOut, summary="Resolve the report")
 async def resolve(
+    public_id: str,
+    data: Resolution | None = None,
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> Report:
+    """The note is the outcome on record (what happened, FIR number); it prints with the case."""
+    report = await apply_action(public_id, "resolve", principal, db)
+    if data and data.note.strip():
+        db.add(
+            history(
+                report,
+                "RESOLUTION_NOTE",
+                "OFFICER",
+                principal.officer.id,  # type: ignore[union-attr]
+                metadata={"text": data.note.strip(), "officer": principal.officer.name},  # type: ignore[union-attr]
+            )
+        )
+        await db.commit()
+    return report
+
+
+# --- case work: notes, messages to the caller, hand-back, shift summary -------
+
+
+class CaseText(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+
+
+async def _case_entry(
+    public_id: str, event: str, text: str, principal: Principal, db: AsyncSession
+) -> Report:
+    if not principal.can(Permission.REPORTS_RESPOND) or not principal.officer:
+        raise HTTPException(status_code=403, detail="Your role cannot work on reports")
+    report = await get_report(db, public_id)
+    authorize(report, principal)
+    db.add(
+        history(
+            report,
+            event,
+            "OFFICER",
+            principal.officer.id,
+            metadata={"text": text.strip(), "officer": principal.officer.name},
+        )
+    )
+    await db.commit()
+    await realtime_hub.office_event(
+        report.office_id, {"type": "report.updated", "report_id": public_id}
+    )
+    return report
+
+
+@router.post("/reports/{public_id}/notes", status_code=201, summary="Add an internal case note")
+async def add_note(
+    public_id: str,
+    data: CaseText,
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    await _case_entry(public_id, "NOTE", data.text, principal, db)
+    return {"status": "saved"}
+
+
+@router.post(
+    "/reports/{public_id}/messages", status_code=201, summary="Send a text message to the caller"
+)
+async def message_caller(
+    public_id: str,
+    data: CaseText,
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """Deaf callers cannot take a phone call; this reaches them in the app instead."""
+    report = await _case_entry(public_id, "MESSAGE_TO_CALLER", data.text, principal, db)
+    text = data.text.strip()
+    # Callers whose duplicate reports were merged into this one get the same updates.
+    children = list(
+        (await db.scalars(select(Report).where(Report.merged_into_id == report.id))).all()
+    )
+    for child in children:
+        db.add(
+            history(
+                child,
+                "MESSAGE_TO_CALLER",
+                "OFFICER",
+                principal.officer.id,  # type: ignore[union-attr]
+                metadata={"text": text, "officer": principal.officer.name},  # type: ignore[union-attr]
+            )
+        )
+    await db.commit()
+    for target in (report, *children):
+        await realtime_hub.user_event(
+            target.user_id,
+            {"type": "report.message", "report_id": target.public_id, "text": text},
+        )
+    return {"status": "sent"}
+
+
+@router.post("/reports/{public_id}/release", response_model=ReportOut, summary="Hand a report back")
+async def release(
     public_id: str,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> Report:
-    return await apply_action(public_id, "resolve", principal, db)
+    """Returns a report the officer holds, not yet on scene, to the unclaimed queue."""
+    if not principal.officer:
+        raise HTTPException(status_code=403, detail="An officer profile is required")
+    report = await get_report(db, public_id)
+    authorize(report, principal)
+    if report.assigned_officer_id != principal.officer.id:
+        raise HTTPException(status_code=403, detail="This report is assigned to another officer")
+    if report.status not in {
+        ReportStatus.ACKNOWLEDGED,
+        ReportStatus.ASSIGNED,
+        ReportStatus.RESPONDING,
+    }:
+        raise HTTPException(
+            status_code=409, detail="Only reports not yet on scene can be handed back"
+        )
+    old = report.status
+    report.status = ReportStatus.NEW
+    report.assigned_officer_id = None
+    report.assigned_officer = None  # loaded relationship would otherwise still name them
+    db.add(history(report, "OFFICER_RELEASED", "OFFICER", principal.officer.id, old))
+    db.add(audit(principal, "OFFICER_RELEASED", "REPORT", public_id))
+    await db.commit()
+    for send in (realtime_hub.office_event, realtime_hub.user_event):
+        await send(
+            report.office_id if send is realtime_hub.office_event else report.user_id,
+            {"type": "report.updated", "report_id": public_id, "status": "NEW"},
+        )
+    return await get_report(db, public_id)
+
+
+class ShiftSummary(BaseModel):
+    active: int
+    resolved_today: int
+    avg_pickup_minutes: float | None
+
+
+@router.get("/me/summary", response_model=ShiftSummary, summary="The officer's own day so far")
+async def my_summary(
+    principal: Principal = Depends(require_officer), db: AsyncSession = Depends(get_db)
+) -> ShiftSummary:
+    if not principal.officer:
+        return ShiftSummary(active=0, resolved_today=0, avg_pickup_minutes=None)
+    start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    mine = Report.assigned_officer_id == principal.officer.id
+    active = await db.scalar(
+        select(func.count()).where(
+            mine, Report.status.not_in([ReportStatus.RESOLVED, ReportStatus.CANCELLED])
+        )
+    )
+    resolved = await db.scalar(
+        select(func.count()).where(
+            mine, Report.status == ReportStatus.RESOLVED, Report.resolved_at >= start
+        )
+    )
+    picked = (
+        await db.execute(
+            select(Report.created_at, Report.acknowledged_at).where(
+                mine, Report.acknowledged_at >= start
+            )
+        )
+    ).all()
+    waits = [(ack - created).total_seconds() / 60 for created, ack in picked if ack and created]
+    return ShiftSummary(
+        active=active or 0,
+        resolved_today=resolved or 0,
+        avg_pickup_minutes=round(sum(waits) / len(waits), 1) if waits else None,
+    )
+
+
+class QueueStats(BaseModel):
+    open: int
+    unclaimed: int
+    urgent: int
+    responding: int
+    resolved_today: int
+
+
+@router.get("/reports-stats", response_model=QueueStats, summary="Queue counts, all reports")
+async def queue_stats(
+    scope: Literal["office", "all"] = Query("office"),
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> QueueStats:
+    """Counted in the database, so the dashboard is right past the newest 100 reports."""
+    base = _scoped(scope, principal).subquery()
+    open_ = base.c.status.not_in([ReportStatus.RESOLVED.value, ReportStatus.CANCELLED.value])
+    start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def count(*conditions):
+        return select(func.count()).select_from(base).where(*conditions).scalar_subquery()
+
+    row = (
+        await db.execute(
+            select(
+                count(open_),
+                count(open_, base.c.assigned_officer_id.is_(None)),
+                count(open_, base.c.priority != Priority.NORMAL.value),
+                count(
+                    base.c.status.in_([ReportStatus.RESPONDING.value, ReportStatus.ARRIVED.value])
+                ),
+                count(base.c.status == ReportStatus.RESOLVED.value, base.c.resolved_at >= start),
+            )
+        )
+    ).one()
+    return QueueStats(
+        open=row[0], unclaimed=row[1], urgent=row[2], responding=row[3], resolved_today=row[4]
+    )

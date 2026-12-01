@@ -1,0 +1,109 @@
+# Production stack on the home server (root@nest). Published ports bind to the
+# NetBird address only. hawk terminates TLS for the public hostnames and
+# forwards LiveKit media (infra repo: services/edge).
+#
+#   cd /opt/isl/src/deploy/home && docker compose up -d --build
+name: isl
+
+services:
+  redis:
+    image: redis:8.2
+    command: redis-server --appendonly yes
+    volumes: [redis-data:/data]
+    restart: unless-stopped
+
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit.yaml
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+    volumes: [./livekit.yaml:/etc/livekit.yaml:ro]
+    ports:
+      - ${TS_IP}:7880:7880
+      - ${TS_IP}:7881:7881
+      - ${TS_IP}:50000-50200:50000-50200/udp
+    depends_on: [redis]
+    restart: unless-stopped
+
+  egress:
+    image: livekit/egress:latest
+    cap_add: [SYS_ADMIN]
+    environment:
+      EGRESS_CONFIG_BODY: |
+        api_key: ${LIVEKIT_API_KEY}
+        api_secret: ${LIVEKIT_API_SECRET}
+        ws_url: ws://livekit:7880
+        insecure: true
+        redis:
+          address: redis:6379
+        session_limits:
+          file_output_max_duration: 1h
+    volumes:
+      - ${DATA_DIR}/api/recordings:/out
+    depends_on: [redis, livekit]
+    restart: unless-stopped
+
+  isl:
+    build:
+      context: ../../isl-recognition-safety
+      network: host # bridge builds time out on nest during parallel downloads
+      args:
+        TORCH_INDEX: https://download.pytorch.org/whl/cu126
+    image: isl-recognition-safety:latest
+    environment:
+      ISL_DEVICE: auto
+      ISL_HWGAT_FP16: "false"
+      ISL_MODELS_DIR: /app/models
+    volumes:
+      - ${DATA_DIR}/models:/app/models
+    shm_size: 2g
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ../../backend
+      network: host
+    image: sign-lang-backend:latest
+    env_file: .env
+    environment:
+      ENVIRONMENT: production
+      DEVELOPMENT_GLOBAL_OFFICER_QUEUE: "false"
+      DATABASE_URL: sqlite+aiosqlite:////data/incident.db
+      UPLOAD_DIR: /data/uploads
+      RECORDING_DIR: /data/recordings
+      CORS_ORIGINS: https://isl.aster0.dev,https://isl.pigeon.aster0.dev
+      LIVEKIT_URL: wss://livekit.pigeon.aster0.dev
+      LIVEKIT_API_URL: http://livekit:7880
+      ISL_RECOGNITION_URL: http://isl:8000
+      ISL_WS_URL: ws://isl:8000/ws/stream
+    volumes:
+      - ${DATA_DIR}/api:/data
+    ports:
+      - ${TS_IP}:8000:8000
+    depends_on: [redis, livekit, isl]
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ../../frontend
+      network: host
+    image: sign-lang-frontend:latest
+    environment:
+      PUBLIC_API_URL: https://islb.pigeon.aster0.dev/api/v1
+      PUBLIC_GOOGLE_MAPS_BROWSER_KEY: ${PUBLIC_GOOGLE_MAPS_BROWSER_KEY:-}
+      # Served on two hostnames, so take the origin from Caddy's headers
+      PROTOCOL_HEADER: x-forwarded-proto
+      HOST_HEADER: x-forwarded-host
+    ports:
+      - ${TS_IP}:3000:3000
+    restart: unless-stopped
+
+volumes:
+  redis-data:

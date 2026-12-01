@@ -61,9 +61,7 @@ async def get_holistic_model(
         async with httpx.AsyncClient(timeout=60.0) as client:
             upstream = await client.get(url)
     except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=503, detail="The landmark model is not installed."
-        ) from exc
+        raise HTTPException(status_code=503, detail="The landmark model is not installed.") from exc
     if upstream.status_code != 200:
         raise HTTPException(status_code=503, detail="The landmark model is not installed.")
 

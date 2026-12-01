@@ -24,6 +24,7 @@
   onMount(async () => {
     if (!auth.can('analytics.view')) return; load(); try { offices = await api<AdminOffice[]>('/admin/offices'); } catch { /* filter stays empty */ } });
   const resolutionRate = $derived(data && data.total ? Math.round((data.resolved / data.total) * 100) : null);
+  const mins = (value: number | null | undefined) => (value == null ? '—' : value < 60 ? `${Math.round(value)} min` : `${(value / 60).toFixed(1)} h`);
 </script>
 
 <svelte:head><title>Analytics · Equal</title></svelte:head>
@@ -65,7 +66,7 @@
         <section class="panel">
           <h2>Officer workload</h2>
           {#if data.officers.length}
-            <table class="data compact"><thead><tr><th>Officer</th><th class="num">Active</th><th class="num">Resolved</th></tr></thead><tbody>{#each data.officers as o (o.officer_id)}<tr><td>{o.name}</td><td class="num" class:hot={o.active >= 3}>{o.active}</td><td class="num">{o.resolved}</td></tr>{/each}</tbody></table>
+            <table class="data compact"><thead><tr><th>Officer</th><th class="num">Active</th><th class="num">Resolved</th><th class="num" title="Average minutes from report to an officer taking it">Pickup</th><th class="num" title="Average minutes from report to arrival on scene">Arrival</th><th class="num" title="Average minutes until the caller got a first written message">First reply</th></tr></thead><tbody>{#each data.officers as o (o.officer_id)}<tr><td>{o.name}{#if o.duty_status && o.duty_status !== 'on_duty'} <small class="muted">· {o.duty_status === 'break' ? 'on break' : 'off duty'}</small>{/if}</td><td class="num" class:hot={o.active >= 3}>{o.active}</td><td class="num">{o.resolved}</td><td class="num">{mins(o.avg_pickup_minutes)}</td><td class="num">{mins(o.avg_arrival_minutes)}</td><td class="num">{mins(o.avg_first_reply_minutes)}</td></tr>{/each}</tbody></table>
           {:else}<p class="muted">No reports were assigned in this period.</p>{/if}
         </section>
       </div>
