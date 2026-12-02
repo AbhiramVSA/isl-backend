@@ -143,7 +143,7 @@ class ReporterOut(BaseModel):
     id: int
     account_id: int
     name: str
-    email: EmailStr
+    email: str  # mobile identifier: email, phone or ID
     phone: str | None
     status: AccountStatus
     created_at: datetime
@@ -217,6 +217,10 @@ class OfficerStat(BaseModel):
     name: str
     active: int
     resolved: int
+    duty_status: str | None = None
+    avg_pickup_minutes: float | None = None
+    avg_arrival_minutes: float | None = None
+    avg_first_reply_minutes: float | None = None
 
 
 class Analytics(BaseModel):

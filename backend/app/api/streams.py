@@ -250,9 +250,7 @@ async def stop_video(
     await realtime_hub.office_event(
         report.office_id, {"type": "stream.stopped", "report_id": public_id}
     )
-    recording_available = bool(
-        await recording_file(session.recording_key) is not None
-    )
+    recording_available = bool(await recording_file(session.recording_key) is not None)
     return StreamState(
         available=True,
         active=False,
@@ -292,9 +290,7 @@ async def get_stream(
         active=session.active,
         requested=bool(session.requested_at),
         recording=bool(session.active and session.egress_id),
-        recording_available=bool(
-            await recording_file(session.recording_key) is not None
-        ),
+        recording_available=bool(await recording_file(session.recording_key) is not None),
         viewer_url=settings.livekit_url if session.active else None,
         access_token=token,
     )

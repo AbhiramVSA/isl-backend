@@ -47,6 +47,8 @@
   <a class="back" href="/dashboard"><span class="flip"><Icon name="chevron" size={16} /></span>Overview</a>
   {#if error && !info}
     <div class="empty"><p>{error}</p><a class="button secondary" href="/dashboard">Back to overview</a></div>
+  {:else if !info}
+    <div class="skeleton" style="height:420px" aria-label="Loading stream"></div>
   {:else}
     <header class="head">
       <div>

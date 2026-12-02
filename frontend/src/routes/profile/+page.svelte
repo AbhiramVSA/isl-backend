@@ -7,12 +7,7 @@
   import { permissionGroups } from '$lib/permissions';
   import Icon from '$lib/components/Icon.svelte';
 
-  let sharing = $state(false); let locationMessage = $state('Location sharing is off.');
   onMount(() => { loadProfile().catch(() => {}); });
-  function share() {
-    if (!navigator.geolocation) { locationMessage = 'Location sharing is not supported on this device.'; return; }
-    navigator.geolocation.getCurrentPosition(() => { sharing = true; locationMessage = 'Your location is available while this app is open.'; }, () => locationMessage = 'Location permission was not granted.');
-  }
 
   let current = $state(''); let next = $state(''); let confirm = $state(''); let saving = $state(false); let formError = $state('');
   const mismatch = $derived(confirm.length > 0 && confirm !== next);
@@ -60,12 +55,6 @@
         <label class="field">Confirm new password<input type="password" bind:value={confirm} autocomplete="new-password" required aria-invalid={mismatch} />{#if mismatch}<small class="bad">Doesn’t match yet.</small>{/if}</label>
         <button class="button" disabled={saving || mismatch || next.length < 10}>{saving ? 'Saving…' : 'Change password'}</button>
       </form>
-    </section>
-    <section class="panel">
-      <h2>Share my location</h2>
-      <p class="muted">{locationMessage}</p>
-      <p class="small">Location is requested only when you enable it and is not tracked after you leave the app.</p>
-      <button class="button secondary" onclick={share} disabled={sharing}>{sharing ? 'Sharing enabled' : 'Enable location'}</button>
     </section>
     <button class="button secondary signout" onclick={signOut}><Icon name="logout" size={16} />Sign out of this device</button>
   </div>

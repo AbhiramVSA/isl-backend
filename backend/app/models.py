@@ -68,6 +68,8 @@ class Account(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Rekognition FaceId (or a mock id) for face sign-in; null until enrolled.
+    face_id: Mapped[str | None] = mapped_column(String(64))
 
 
 class User(Base):
@@ -76,6 +78,9 @@ class User(Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), unique=True)
     name: Mapped[str] = mapped_column(String(120))
     phone: Mapped[str | None] = mapped_column(String(32))
+    # What responders should know before they arrive (needs, medical, contact). The caller
+    # fills it in the app; see schemas.SafetyProfile.
+    safety_profile: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     account: Mapped[Account] = relationship()
 
@@ -88,6 +93,14 @@ class Officer(Base):
     badge_number: Mapped[str] = mapped_column(String(64), unique=True)
     rank: Mapped[str | None] = mapped_column(String(80))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # on_duty | break | off_duty. Set by the officer; shown to whoever assigns reports.
+    duty_status: Mapped[str] = mapped_column(
+        String(16), default="on_duty", server_default="on_duty"
+    )
+    # Last position the officer's browser sent while responding.
+    last_latitude: Mapped[float | None] = mapped_column(Float)
+    last_longitude: Mapped[float | None] = mapped_column(Float)
+    last_location_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     account: Mapped[Account] = relationship()
 
@@ -169,6 +182,8 @@ class Report(Base):
     reporter_name: Mapped[str | None] = mapped_column(String(120))
     source: Mapped[str | None] = mapped_column(String(20))
     generated_by: Mapped[str | None] = mapped_column(String(60))
+    # Set when an officer folds this report into another one about the same incident.
+    merged_into_id: Mapped[int | None] = mapped_column(ForeignKey("reports.id"), index=True)
 
     office: Mapped[Office] = relationship()
     assigned_officer: Mapped[Officer | None] = relationship()

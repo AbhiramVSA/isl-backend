@@ -12,9 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import httpx
 
 from app.core.config import settings
-from app.db import get_db
+from app.db import SessionLocal, get_db
 from app.dependencies import Principal, require_officer, require_user
-from app.models import ReportHistory, StreamSession
+from app.models import Report, ReportHistory, ReportMedia, StreamSession
+from app.services import pipelines
 from app.services.realtime import realtime_hub
 from app.services.recordings import recording_file
 from app.services.reports import get_report
@@ -44,6 +45,8 @@ class SignTranscription(BaseModel):
 
 
 router = APIRouter(tags=["Sign transcription"])
+SIGN_PIPELINE = "sign"
+LIVE_RECORDING = "live-recording"  # the id the officer video list gives the live-video recording
 ALLOWED_VIDEO_TYPES = {"video/mp4", "video/webm", "video/quicktime"}
 VIDEO_SUFFIXES = {"video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov"}
 
@@ -61,9 +64,7 @@ async def get_holistic_model(
         async with httpx.AsyncClient(timeout=60.0) as client:
             upstream = await client.get(url)
     except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=503, detail="The landmark model is not installed."
-        ) from exc
+        raise HTTPException(status_code=503, detail="The landmark model is not installed.") from exc
     if upstream.status_code != 200:
         raise HTTPException(status_code=503, detail="The landmark model is not installed.")
 
@@ -93,37 +94,67 @@ async def transcribe_saved_video(
     report = await get_report(db, public_id)
     if not principal.user or report.user_id != principal.user.id:
         raise HTTPException(status_code=403, detail="You do not have access to this recording.")
-    session = await db.scalar(select(StreamSession).where(StreamSession.report_id == report.id))
-    if not session or not session.recording_key:
-        raise HTTPException(
-            status_code=409, detail="No saved video is available for transcription."
-        )
-    if session.active:
-        raise HTTPException(status_code=409, detail="End the video before starting transcription.")
-    recording = await recording_file(session.recording_key)
-    if recording is None:
-        raise HTTPException(
-            status_code=409,
-            detail="The saved video is still being prepared. Try again in a moment.",
-        )
+    return await transcribe_report_video(public_id, LIVE_RECORDING, ("USER", principal.user.id))
 
-    result = SignTranscription.model_validate(await transcribe_video(recording))
-    db.add(
-        ReportHistory(
-            report_id=report.id,
-            actor_type="USER",
-            actor_id=principal.user.id,
-            event="SIGN_TRANSCRIBED",
-            new_status=report.status.value,
-            event_metadata=result.model_dump(mode="json"),
+
+async def _video_path(db: AsyncSession, report: Report, video_id: str) -> Path:
+    """The file behind a video id from the officer video list."""
+    if video_id == LIVE_RECORDING:
+        session = await db.scalar(select(StreamSession).where(StreamSession.report_id == report.id))
+        if not session or not session.recording_key:
+            raise HTTPException(
+                status_code=409, detail="No saved video is available for transcription."
+            )
+        if session.active:
+            raise HTTPException(
+                status_code=409, detail="End the video before starting transcription."
+            )
+        recording = await recording_file(session.recording_key)
+        if recording is None:
+            raise HTTPException(
+                status_code=409,
+                detail="The saved video is still being prepared. Try again in a moment.",
+            )
+        return recording
+    media_id = video_id.removeprefix("upload-")
+    media = await db.get(ReportMedia, int(media_id)) if media_id.isdigit() else None
+    if media is None or media.report_id != report.id or media.media_type != "video":
+        raise HTTPException(status_code=404, detail="Video not found")
+    path = settings.upload_dir / media.storage_key
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="The video file is missing on the server.")
+    return path
+
+
+async def transcribe_report_video(
+    public_id: str, video_id: str, actor: tuple[str, int | None]
+) -> SignTranscription:
+    """Transcribes one of a report's videos as a tracked pipeline run."""
+
+    async def work() -> SignTranscription:
+        async with SessionLocal() as db:
+            path = await _video_path(db, await get_report(db, public_id), video_id)
+        result = SignTranscription.model_validate(await transcribe_video(path))
+        async with SessionLocal() as db:
+            report = await get_report(db, public_id)
+            db.add(
+                ReportHistory(
+                    report_id=report.id,
+                    actor_type=actor[0],
+                    actor_id=actor[1],
+                    event="SIGN_TRANSCRIBED",
+                    new_status=report.status.value,
+                    event_metadata={**result.model_dump(mode="json"), "video": video_id},
+                )
+            )
+            await db.commit()
+            office_id = report.office_id
+        await realtime_hub.office_event(
+            office_id, {"type": "transcription.ready", "report_id": public_id}
         )
-    )
-    await db.commit()
-    await realtime_hub.office_event(
-        report.office_id,
-        {"type": "transcription.ready", "report_id": public_id},
-    )
-    return result
+        return result
+
+    return await pipelines.run(public_id, SIGN_PIPELINE, video_id, work, actor)
 
 
 @router.post(

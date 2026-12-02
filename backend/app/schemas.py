@@ -115,6 +115,9 @@ class ReportOut(ORMModel):
     office: OfficeOut
     assigned_officer: OfficerSummary | None
     transcript_available: bool = False
+    # The caller wrote last and no officer has answered.
+    awaiting_reply: bool = False
+    caller_safe: bool = False
     # Written by the Equal app; empty on reports from other sources.
     reference_code: str | None = None
     title: str | None = None
@@ -166,6 +169,7 @@ class RouteOut(BaseModel):
 
 
 class HistoryOut(ORMModel):
+    id: int
     event: str
     old_status: str | None
     new_status: str | None
@@ -202,9 +206,39 @@ class ReportVideoOut(BaseModel):
     created_at: datetime
 
 
+NEEDS = {"deaf", "hard_of_hearing", "blind", "low_vision", "non_speaking", "wheelchair"}
+CONTACT_WAYS = {"text", "video", "voice"}
+
+
+class SafetyProfile(BaseModel):
+    """What responders should know about a caller before they arrive."""
+
+    needs: list[str] = Field(default_factory=list, max_length=6)
+    preferred_contact: str = "text"
+    blood_group: str | None = Field(default=None, max_length=8)
+    medical_notes: str | None = Field(default=None, max_length=500)
+    emergency_contact_name: str | None = Field(default=None, max_length=120)
+    emergency_contact_phone: str | None = Field(default=None, max_length=32)
+
+    @field_validator("needs")
+    @classmethod
+    def _known_needs(cls, value: list[str]) -> list[str]:
+        unknown = set(value) - NEEDS
+        if unknown:
+            raise ValueError(f"unknown needs: {sorted(unknown)}")
+        return sorted(set(value))
+
+    @field_validator("preferred_contact")
+    @classmethod
+    def _known_contact(cls, value: str) -> str:
+        if value not in CONTACT_WAYS:
+            raise ValueError(f"preferred_contact must be one of {sorted(CONTACT_WAYS)}")
+        return value
+
+
 class ReporterDetails(BaseModel):
     name: str
-    email: EmailStr
+    email: str  # mobile identifier: email, phone or ID
     phone: str | None
     joined_at: datetime
     last_login_at: datetime | None
@@ -212,6 +246,7 @@ class ReporterDetails(BaseModel):
     active_reports: int
     resolved_reports: int
     reports: list[ReportOut]
+    profile: SafetyProfile | None = None
 
 
 class AdminOfficeCreate(BaseModel):

@@ -165,7 +165,7 @@
 
 <style>
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:1rem}
-  .office{display:grid;gap:.9rem;align-content:start}.office.inactive{opacity:.72}
+  .office{display:grid;gap:.9rem;align-content:start}.office.inactive{border-style:dashed}
   .office header{display:flex;justify-content:space-between;gap:.8rem;align-items:flex-start}
   .office h2{margin:0;font-size:1.05rem}.office header p{margin:.25rem 0 0;color:var(--muted);font-size:.86rem}
   dl{display:grid;grid-template-columns:repeat(4,1fr);gap:.4rem;margin:0}

@@ -2,6 +2,8 @@
 # Downloads any missing model weights into /app/models (a volume), then starts the server.
 set -e
 cd /app
+# Restore repo-shipped label maps onto the volume without overwriting existing files
+mkdir -p /app/models && cp -rn /app/models-seed/. /app/models/ 2>/dev/null || true
 if [ "${ISL_SKIP_MODEL_DOWNLOAD:-0}" != "1" ]; then
   echo "[entrypoint] checking model weights in /app/models ..."
   python scripts/download_models.py || echo "[entrypoint] WARNING: some downloads failed; those heads will be disabled (see /api/health)"

@@ -1,0 +1,14 @@
+# Keys come from LIVEKIT_KEYS (compose.yml). Media reaches this container
+# through nginx-stream on hawk, so clients are given hawk's
+# public address as the ICE candidate.
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50200
+  use_external_ip: false
+  node_ip: 172.232.115.40
+redis:
+  address: redis:6379
+logging:
+  level: info

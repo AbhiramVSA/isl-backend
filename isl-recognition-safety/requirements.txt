@@ -18,6 +18,8 @@ pydantic>=2.7
 pydantic-settings>=2.3
 websockets>=12
 anthropic>=1.0
+# caller audio distress models (backend/app/api/audio.py)
+transformers>=4.44,<5
 gdown>=5.2
 requests>=2.32
 pytest>=8

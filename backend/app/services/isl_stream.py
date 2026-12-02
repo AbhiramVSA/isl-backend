@@ -27,6 +27,8 @@ ISL_DOWN_MESSAGE = (
     "Record a short clip instead with POST /app/api/v1/predict."
 )
 
+ISL_LOST_MESSAGE = "Sign translation stopped partway. Your video was still recorded."
+
 CONTROL_ACTIONS = {"reset", "end_sentence", "config"}
 
 

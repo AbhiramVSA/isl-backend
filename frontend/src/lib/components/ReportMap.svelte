@@ -5,6 +5,13 @@
   let { report, location = null, reports = [] }: { report?: Report; location?: Location | null; reports?: Report[] } = $props();
   let container: HTMLDivElement;
   let map: import('maplibre-gl').Map;
+  // The caller's latest position follows `location` instead of being fixed at load.
+  let livePin = $state.raw<import('maplibre-gl').Marker | null>(null);
+  $effect(() => {
+    if (!livePin || !location) return;
+    livePin.setLngLat([location.longitude, location.latitude]);
+    if (!livePin.getElement().isConnected) livePin.addTo(map);
+  });
   onMount(() => {
     let cancelled = false;
     void (async () => {
@@ -23,7 +30,12 @@
       const popup = new maplibre.Popup({ offset: 18 }).setDOMContent(content);
       new maplibre.Marker({ element: node }).setLngLat([item.initial_longitude, item.initial_latitude]).setPopup(popup).addTo(map);
     }
-    if (report && location) new maplibre.Marker({ color: '#256f83' }).setLngLat([location.longitude, location.latitude]).addTo(map);
+    if (report) {
+      const pin = new maplibre.Marker({ color: '#256f83' }).setLngLat(location ? [location.longitude, location.latitude] : center);
+      pin.getElement().title = 'Caller now';
+      if (location) pin.addTo(map);
+      livePin = pin;
+    }
     })();
     return () => { cancelled = true; map?.remove(); };
   });

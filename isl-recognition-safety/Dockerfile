@@ -20,9 +20,10 @@ RUN node scripts/copy-wasm.mjs && npx vite build
 # ---------- stage 2: backend ----------
 FROM python:3.12-slim-bookworm AS backend
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 DEBIAN_FRONTEND=noninteractive
+# ffmpeg: decodes caller .m4a audio for backend/app/api/audio.py
 # libegl1/libgles2/libopengl0: MediaPipe's Linux wheel links against EGL even for CPU inference
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libgl1 libegl1 libgles2 libopengl0 libglib2.0-0 libgomp1 curl unzip ca-certificates \
+        libgl1 libegl1 libgles2 libopengl0 libglib2.0-0 libgomp1 ffmpeg curl unzip ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 # PyTorch first (CUDA 12.6 wheels; override TORCH_INDEX for CPU-only: https://download.pytorch.org/whl/cpu)
@@ -35,6 +36,8 @@ COPY scripts ./scripts
 COPY models/hwgat/class_map_FDMSE.csv ./models/hwgat/
 COPY models/include/label_map_include.json models/include/label_map_include50.json ./models/include/
 COPY models/openhands/include_slgcn_classes.json ./models/openhands/
+# Seed copy: a volume mounted at /app/models hides the files above; the entrypoint restores them
+RUN cp -r /app/models /app/models-seed
 COPY docs ./docs
 COPY README.md .env.example ./
 COPY --from=frontend /build/frontend/dist ./frontend/dist

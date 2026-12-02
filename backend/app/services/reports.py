@@ -29,9 +29,30 @@ async def report_outputs_with_transcripts(
             )
         ).all()
     )
+    # One pass over the conversation events: who spoke last, and whether the caller said
+    # they are safe. Ordered, so the last one seen per report is the newest.
+    last_message: dict[int, str] = {}
+    safe_ids: set[int] = set()
+    rows = await db.execute(
+        select(ReportHistory.report_id, ReportHistory.event)
+        .where(
+            ReportHistory.report_id.in_([report.id for report in reports]),
+            ReportHistory.event.in_(["MESSAGE_TO_CALLER", "MESSAGE_FROM_CALLER", "CALLER_SAFE"]),
+        )
+        .order_by(ReportHistory.created_at, ReportHistory.id)
+    )
+    for report_id, event in rows.all():
+        if event == "CALLER_SAFE":
+            safe_ids.add(report_id)
+        else:
+            last_message[report_id] = event
     return [
         ReportOut.model_validate(report).model_copy(
-            update={"transcript_available": report.id in transcript_ids}
+            update={
+                "transcript_available": report.id in transcript_ids,
+                "awaiting_reply": last_message.get(report.id) == "MESSAGE_FROM_CALLER",
+                "caller_safe": report.id in safe_ids,
+            }
         )
         for report in reports
     ]

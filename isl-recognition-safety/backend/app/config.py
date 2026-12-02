@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     ollama_url: str = "http://localhost:11434"
     llm_timeout_s: float = 20.0
 
+    # Caller audio distress scoring (Hugging Face ids; weights download on first request)
+    audio_sound_model: str = "MIT/ast-finetuned-audioset-10-10-0.4593"
+    audio_emotion_model: str = "Dpngtm/wav2vec2-emotion-recognition"
+    audio_speech_model: str = "openai/whisper-small"
+    audio_max_mb: int = 10
+
     # Uploads
     max_upload_mb: int = 200
     upload_max_width: int = 960
