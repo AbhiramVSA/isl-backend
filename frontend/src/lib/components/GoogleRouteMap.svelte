@@ -1,24 +1,8 @@
-<script lang="ts" module>
-  let loader: Promise<void> | null = null;
-  function loadGoogleMaps(key: string, onAuthFailure: () => void): Promise<void> {
-    const callbacks = window as unknown as Record<string, () => void>;
-    callbacks.gm_authFailure = onAuthFailure;
-    loader ??= new Promise<void>((resolve, reject) => {
-      callbacks.__equalGoogleMapsReady = () => resolve();
-      const script = document.createElement('script');
-      script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&v=weekly&loading=async&callback=__equalGoogleMapsReady`;
-      script.async = true;
-      script.onerror = () => { loader = null; script.remove(); reject(new Error('Google Maps failed to load')); };
-      document.head.append(script);
-    });
-    return loader;
-  }
-</script>
-
 <script lang="ts">
   import { onMount } from 'svelte';
   import { env } from '$env/dynamic/public';
   import { api } from '$lib/api/client';
+  import { loadGoogleMaps } from '$lib/googleMaps';
   import ReportMap from '$lib/components/ReportMap.svelte';
   import type { Location, Report, RouteInfo } from '$lib/types';
 

@@ -2,7 +2,7 @@
   import { onMount, untrack } from 'svelte';
   import { api, errorMessage } from '$lib/api/client';
   import { connection } from '$lib/realtime.svelte';
-  import ReportMap from '$lib/components/ReportMap.svelte';
+  import GoogleReportsMap from '$lib/components/GoogleReportsMap.svelte';
   import { categoryLabel, priorityLabel, type Priority, type Report, type ReportsPage } from '$lib/types';
   import { relativeTime } from '$lib/time';
 
@@ -40,7 +40,7 @@
     <button class="toggle" aria-pressed={unclaimedOnly} onclick={() => (unclaimedOnly = !unclaimedOnly)}>Unclaimed only</button>
   </div>
   <div class="layout">
-    <div class="map-panel">{#key mapKey}<ReportMap reports={visible} />{/key}</div>
+    <div class="map-panel">{#key mapKey}<GoogleReportsMap reports={visible} />{/key}</div>
     <aside class="list" aria-label="Reports on the map">
       {#if visible.length}
         <ul>
