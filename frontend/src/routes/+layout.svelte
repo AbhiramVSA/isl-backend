@@ -28,6 +28,7 @@
       { href: '/reports', label: 'Report queue', icon: 'queue', show: ['reports.view'] },
       { href: '/map', label: 'Live map', icon: 'map', show: ['reports.view'], exact: true },
       { href: '/history', label: 'History', icon: 'history', show: ['reports.view'], exact: true },
+      { href: '/processing', label: 'Processing', icon: 'refresh', show: ['reports.view'], exact: true },
       { href: '/field', label: 'Field view', icon: 'field', show: ['reports.respond'], exact: true },
       { href: '/phrases', label: 'Phrase cards', icon: 'cards', show: ['reports.respond'], exact: true }
     ] },

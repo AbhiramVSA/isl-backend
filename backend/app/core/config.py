@@ -38,6 +38,13 @@ class Settings(BaseSettings):
     isl_recognition_url: str = "http://isl:8000"
     isl_recognition_timeout_seconds: float = 180.0
     isl_recognition_poll_seconds: float = 0.5
+    # Background audio is sent to the same service for scream/fear scoring.
+    audio_analysis_enabled: bool = True
+    audio_analysis_timeout_seconds: float = 120.0
+    # A clip at or above either score raises the report one priority level. AudioSet sound
+    # scores are independent probabilities: real screams scored 0.25-0.58, speech 0.001.
+    audio_scream_threshold: float = 0.2
+    audio_fear_threshold: float = 0.5
     # /predict answers "Unknown" below this, so a guess is never shown as a translation.
     predict_min_confidence: float = 0.35
 

@@ -5,6 +5,8 @@ os.environ["ENVIRONMENT"] = "test"
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test_incident.db"
 os.environ["SECRET_KEY"] = "test-secret-key-with-sufficient-length"
 os.environ["GOOGLE_MAPS_SERVER_KEY"] = ""
+# No recognition service in tests; the audio analysis test turns this on with a fake.
+os.environ["AUDIO_ANALYSIS_ENABLED"] = "false"
 # Uploaded photos and videos go to a throwaway folder, not the real uploads/.
 os.environ["UPLOAD_DIR"] = tempfile.mkdtemp(prefix="equal-test-")
 

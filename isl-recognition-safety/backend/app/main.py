@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import analyze, stream
+from .api import analyze, audio, stream
 from .api.state import state
 from .config import settings
 from .safety.monitor import SAFETY_LEXICON
@@ -34,6 +34,7 @@ app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.co
                    allow_methods=["*"], allow_headers=["*"])
 app.include_router(stream.router)
 app.include_router(analyze.router)
+app.include_router(audio.router)
 
 
 @app.get("/api/health")

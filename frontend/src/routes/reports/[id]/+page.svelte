@@ -7,7 +7,7 @@
   import { connection } from '$lib/realtime.svelte';
   import { toast } from '$lib/toast.svelte';
   import { localDate, localDateTime, localTime, parseApiTime, relativeTime } from '$lib/time';
-  import { categoryLabel, priorityLabel, statusLabel, type History, type LiveStream, type Location, type Related, type Report, type ReportStatus } from '$lib/types';
+  import { categoryLabel, pipelineStatusClass, pipelineStatusLabel, priorityLabel, rerunPath, statusLabel, type History, type PipelineJob, type LiveStream, type Location, type Related, type Report, type ReportStatus } from '$lib/types';
   import GoogleRouteMap from '$lib/components/GoogleRouteMap.svelte';
   import LiveVideo from '$lib/components/LiveVideo.svelte';
   import LiveSignPlayer from '$lib/components/LiveSignPlayer.svelte';
@@ -97,7 +97,7 @@
     VIDEO_STARTED: 'Live video started', VIDEO_STOPPED: 'Live video stopped', SIGN_TRANSCRIBED: 'Signing video transcribed', SIGN_VIDEO_ATTACHED: 'Signing video attached',
     NOTE: 'Case note', MESSAGE_TO_CALLER: 'Message sent to the caller', MESSAGE_FROM_CALLER: 'Caller replied', CALLER_SAFE: 'Caller says they are safe now', OFFICER_RELEASED: 'Handed back to the queue',
     ESCALATED: 'Asked for more help', HANDOVER: 'Handed over at end of shift', MERGED: 'Merged into another report', DUPLICATE_ADDED: 'Duplicate report merged in',
-    PHOTO_REQUESTED: 'Photo requested from the caller', PHOTO_ADDED: 'Caller sent a photo', RESOLUTION_NOTE: 'Outcome recorded'
+    PHOTO_REQUESTED: 'Photo requested from the caller', PHOTO_ADDED: 'Caller sent a photo', AUDIO_ADDED: 'Audio from the caller\'s phone', AUDIO_DISTRESS: 'Distress heard in caller audio', RESOLUTION_NOTE: 'Outcome recorded'
   };
 
   // Case notes (team only) and messages (reach the caller's app). Both live in the timeline.
@@ -204,6 +204,21 @@
       }
     } catch { /* photos are optional */ }
   }
+  // Background audio the app records while it is open; fetched with auth like photos.
+  let audioClips = $state<Photo[]>([]); let audioUrls = $state<Record<number, string>>({});
+  async function loadAudio() {
+    try {
+      audioClips = await api<Photo[]>(`/officer/reports/${id}/audio`);
+      for (const clip of audioClips) {
+        if (audioUrls[clip.id]) continue;
+        const response = await fetch(`${base}/officer/reports/${id}/audio/${clip.id}`, { headers: { Authorization: `Bearer ${auth.accessToken}` } });
+        if (response.ok) audioUrls = { ...audioUrls, [clip.id]: URL.createObjectURL(await response.blob()) };
+      }
+    } catch { /* audio is optional */ }
+  }
+  // Scores the recognition service added to each clip (scream/fear 0-1, transcript).
+  type AudioAnalysis = { scream: number; fear: number; transcript: string; distress: { scream: boolean; fear: boolean } };
+  const audioAnalysis = $derived(Object.fromEntries(history.filter((h) => h.event === 'AUDIO_ADDED' && h.event_metadata.analysis).map((h) => [h.id, h.event_metadata.analysis as AudioAnalysis])) as Record<number, AudioAnalysis>);
   const photoAsked = $derived.by(() => {
     const events = history.filter((h) => h.event === 'PHOTO_REQUESTED' || h.event === 'PHOTO_ADDED');
     return events.at(-1)?.event === 'PHOTO_REQUESTED';
@@ -222,10 +237,25 @@
   const duplicates = $derived((related?.nearby ?? []).filter((r) => r.distance_km < 1 && !['RESOLVED', 'CANCELLED'].includes(r.status) && report && Math.abs(Date.parse(r.created_at) - Date.parse(report.created_at)) < 3_600_000));
   const safeAt = $derived([...history].reverse().find((item) => item.event === 'CALLER_SAFE')?.created_at ?? null);
   const canRelease = $derived(isMine && (report?.status === 'ACKNOWLEDGED' || report?.status === 'ASSIGNED' || report?.status === 'RESPONDING'));
-  const timeline = $derived(history.filter((item) => item.event !== 'LOCATION_UPDATED'));
+  const timeline = $derived(history.filter((item) => item.event !== 'LOCATION_UPDATED' && item.event !== 'PIPELINE_RUN'));
+
+  // Processing runs (sign transcription, audio scoring) on this case's clips and videos.
+  let jobs = $state<PipelineJob[]>([]); let rerunning = $state('');
+  const failedJobs = $derived(jobs.filter((job) => job.status === 'failed').length);
+  async function loadJobs() {
+    try { jobs = await api<PipelineJob[]>(`/officer/reports/${id}/pipelines`); } catch { /* the panel is optional */ }
+  }
+  async function rerun(job: PipelineJob) {
+    rerunning = job.pipeline + job.target;
+    try { await api(rerunPath(id, job), { method: 'POST' }); toast.success(`${job.name} queued.`); await loadJobs(); }
+    catch (e) { toast.error(e instanceof Error ? e.message : 'Could not start that step.'); }
+    finally { rerunning = ''; }
+  }
 
   async function load() {
     loadPhotos();
+    loadAudio();
+    loadJobs();
     try {
       [report, reporter, location, history, related, stream, videos, liveStream] = await Promise.all([
         api<Report>(`/officer/reports/${id}`),
@@ -316,10 +346,11 @@
     if (!event) return;
     // Pushed on every caller GPS ping: apply it in place instead of polling.
     if (event.type === 'location.updated' && event.report_id === id && event.location) { untrack(() => { location = event.location as Location; }); return; }
-    const mine = event.report_id === id && ['transcription.ready', 'report.updated', 'report.reply', 'report.safe', 'report.photo', 'live.linked'].includes(String(event.type));
+    if (event.type === 'pipeline.updated' && event.report_id === id) { untrack(() => loadJobs()); return; }
+    const mine = event.report_id === id && ['transcription.ready', 'report.updated', 'report.reply', 'report.safe', 'report.photo', 'report.audio', 'live.linked'].includes(String(event.type));
     if (mine) untrack(() => load());
   });
-  onDestroy(() => [...Object.values(videoUrls), ...Object.values(photoUrls)].forEach((url) => URL.revokeObjectURL(url)));
+  onDestroy(() => [...Object.values(videoUrls), ...Object.values(photoUrls), ...Object.values(audioUrls)].forEach((url) => URL.revokeObjectURL(url)));
 </script>
 
 <svelte:head><title>{heading || 'Report'} · Equal</title></svelte:head>
@@ -452,6 +483,30 @@
           {#if photos.length}
             <ul class="photo-grid">{#each photos as photo (photo.id)}<li>{#if photoUrls[photo.id]}<a href={photoUrls[photo.id]} target="_blank" rel="noreferrer"><img src={photoUrls[photo.id]} alt={`Photo sent by the caller ${relativeTime(photo.created_at)}`} /></a>{:else}<div class="skeleton photo-skel"></div>{/if}<small>{relativeTime(photo.created_at)}</small></li>{/each}</ul>
           {:else}<p class="muted">Ask for a photo of the scene, an injury or a suspect. The caller gets a camera button in the app.</p>{/if}
+        </section>
+      {/if}
+      {#if audioClips.length}
+        <section class="panel" aria-labelledby="audio-title">
+          <h2 id="audio-title">Audio from the caller's phone</h2>
+          <ul class="audio-list">{#each audioClips as clip (clip.id)}<li>{#if audioUrls[clip.id]}<audio controls preload="metadata" src={audioUrls[clip.id]}></audio>{:else}<div class="skeleton audio-skel"></div>{/if}<small>{relativeTime(clip.created_at)}</small>{#if audioAnalysis[clip.id]}{@const a = audioAnalysis[clip.id]}<div class="audio-cues">{#if a.distress.scream}<span class="chip alert">Scream or crying heard ({Math.round(a.scream * 100)}%)</span>{/if}{#if a.distress.fear}<span class="chip alert">Voice sounds fearful ({Math.round(a.fear * 100)}%)</span>{/if}{#if a.transcript}<q>{a.transcript}</q>{:else if !a.distress.scream && !a.distress.fear}<span class="muted">No speech or distress detected</span>{/if}</div>{/if}</li>{/each}</ul>
+        </section>
+      {/if}
+
+      {#if jobs.length}
+        <section class="panel" aria-labelledby="processing-title">
+          <div class="panel-title-row"><h2 id="processing-title">Processing</h2>{#if failedJobs}<span class="pill critical">{failedJobs} failed</span>{/if}</div>
+          <p class="muted">Sign transcription and audio scoring for this case. Run a step again if it failed or the result looks wrong.</p>
+          <ul class="jobs">
+            {#each jobs as job (job.pipeline + job.target)}
+              <li class:failed={job.status === 'failed'}>
+                <div class="job-head"><strong>{job.name}</strong><span class="pill {pipelineStatusClass[job.status]}">{pipelineStatusLabel[job.status]}</span></div>
+                <small class="muted">{job.label}{#if job.created_at} · recorded {relativeTime(job.created_at)}{/if}{#if job.finished_at} · last run {relativeTime(job.finished_at)}{/if}{#if job.ms != null} in {(job.ms / 1000).toFixed(1)} s{/if}{#if job.attempts > 1} · {job.attempts} attempts{/if}</small>
+                {#if job.error}<p class="job-error">{job.error}</p>{/if}
+                {#if job.summary}<p class="job-summary">{job.summary}</p>{/if}
+                {#if auth.can('reports.respond')}<button class="button ghost small" disabled={job.status === 'running' || rerunning === job.pipeline + job.target} onclick={() => rerun(job)}><Icon name="refresh" size={14} />{job.status === 'not_run' ? 'Run' : 'Run again'}</button>{/if}
+              </li>
+            {/each}
+          </ul>
         </section>
       {/if}
 
@@ -590,6 +645,22 @@
   .photo-grid{list-style:none;margin:.6rem 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:.6rem}
   .photo-grid img,.photo-skel{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}
   .photo-grid small{color:var(--muted)}
+  .audio-list{list-style:none;margin:.6rem 0 0;padding:0;display:grid;gap:.5rem}
+  .audio-list li{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap}
+  .audio-list audio{flex:1;min-width:220px;max-width:100%}
+  .audio-skel{flex:1;height:40px;border-radius:8px}
+  .audio-list small{color:var(--muted)}
+  .panel-title-row{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
+  .jobs{list-style:none;margin:.6rem 0 0;padding:0;display:grid;gap:.5rem}
+  .jobs li{display:grid;gap:.3rem;padding:.7rem .8rem;border:1px solid var(--line);border-radius:8px}
+  .jobs li.failed{border-color:#efc5c1;background:#fffafa}
+  .jobs .button{justify-self:start}
+  .job-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+  .job-error{margin:0;color:#922b26;font-size:.86rem;overflow-wrap:anywhere}
+  .job-summary{margin:0;font-size:.86rem;color:var(--ink-2);overflow-wrap:anywhere}
+  .audio-cues{flex-basis:100%;display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}
+  .audio-cues .chip.alert{background:var(--red-soft);color:#922b26;border-color:#efc5c1}
+  .audio-cues q{color:var(--ink);font-style:italic;overflow-wrap:anywhere}
   .chip.lang[aria-pressed='true']{background:var(--navy);border-color:var(--navy);color:#fff}
   .dup-banner{display:flex;gap:.6rem;align-items:flex-start;background:var(--amber-soft);color:#5c3a00;border:1px solid #ecd09f;border-radius:var(--radius);padding:.75rem 1rem;margin:0 0 1rem;line-height:1.45}
   .dup-banner a{color:inherit;font-weight:750}

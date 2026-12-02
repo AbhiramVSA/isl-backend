@@ -21,7 +21,14 @@ export interface LiveStream {
 export interface ReportsPage { items: Report[]; page: number; page_size: number; total: number }
 export interface RouteInfo { origin_latitude: number; origin_longitude: number; destination_latitude: number; destination_longitude: number; accuracy: number | null; duration_seconds: number; distance_meters: number; encoded_polyline: string }
 export interface Location { latitude: number; longitude: number; accuracy: number | null; speed: number | null; heading: number | null; recorded_at: string }
-export interface History { event: string; old_status: string | null; new_status: string | null; event_metadata: Record<string, unknown>; created_at: string }
+export interface History { id: number; event: string; old_status: string | null; new_status: string | null; event_metadata: Record<string, unknown>; created_at: string }
+export type PipelineStatus = 'not_run' | 'running' | 'done' | 'failed';
+export type PipelineJob = { pipeline: 'audio' | 'sign'; name: string; target: string; label: string; status: PipelineStatus; error: string | null; started_at: string | null; finished_at: string | null; ms: number | null; attempts: number; summary: string | null; created_at: string | null };
+export type FailedJob = PipelineJob & { report_id: string; reference_code: string | null; report_title: string | null };
+export const pipelineStatusLabel: Record<PipelineStatus, string> = { not_run: 'Not run', running: 'Running…', done: 'Done', failed: 'Failed' };
+export const pipelineStatusClass: Record<PipelineStatus, string> = { not_run: 'off', running: 'normal', done: 'ok', failed: 'critical' };
+/** Re-queues one pipeline on one clip or video; the server answers 202 and pushes pipeline.updated. */
+export const rerunPath = (reportId: string, job: Pick<PipelineJob, 'pipeline' | 'target'>) => `/officer/reports/${reportId}/pipelines/${job.pipeline}/${encodeURIComponent(job.target)}`;
 export interface Related { nearby: (Report & { distance_km: number })[]; same_user: Report[]; same_office: Report[] }
 
 export const statusLabel: Record<ReportStatus, string> = {

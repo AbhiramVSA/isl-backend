@@ -169,6 +169,7 @@ class RouteOut(BaseModel):
 
 
 class HistoryOut(ORMModel):
+    id: int
     event: str
     old_status: str | None
     new_status: str | None

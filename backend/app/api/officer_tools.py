@@ -335,3 +335,44 @@ async def get_photo(
     db.add(audit(principal, "PHOTO_VIEWED", "REPORT", public_id, {"photo": photo_id}))
     await db.commit()
     return FileResponse(path, media_type=row.event_metadata.get("type", "image/jpeg"))
+
+
+@router.get("/reports/{public_id}/audio", response_model=list[PhotoOut], summary="Caller audio")
+async def list_audio(
+    public_id: str,
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> list[PhotoOut]:
+    report = await get_report(db, public_id)
+    authorize(report, principal)
+    rows = await db.scalars(
+        select(ReportHistory)
+        .where(ReportHistory.report_id == report.id, ReportHistory.event == "AUDIO_ADDED")
+        .order_by(ReportHistory.created_at.desc())
+    )
+    return [PhotoOut(id=row.id, created_at=row.created_at) for row in rows.all()]
+
+
+@router.get("/reports/{public_id}/audio/{clip_id}", summary="One audio clip")
+async def get_audio(
+    public_id: str,
+    clip_id: int,
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> FileResponse:
+    report = await get_report(db, public_id)
+    authorize(report, principal)
+    row = await db.scalar(
+        select(ReportHistory).where(
+            ReportHistory.id == clip_id,
+            ReportHistory.report_id == report.id,
+            ReportHistory.event == "AUDIO_ADDED",
+        )
+    )
+    key = row.event_metadata.get("key") if row else None
+    path = settings.upload_dir / "audio" / key if key else None
+    if not path or not path.is_file():
+        raise HTTPException(status_code=404, detail="Audio not found")
+    db.add(audit(principal, "AUDIO_PLAYED", "REPORT", public_id, {"clip": clip_id}))
+    await db.commit()
+    return FileResponse(path, media_type="audio/mp4")

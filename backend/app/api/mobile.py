@@ -71,6 +71,7 @@ from app.schemas_mobile import (
     StationListResponse,
     StationResponse,
 )
+from app.services.audio_analysis import analyze_audio
 from app.services.face_auth import ENROLL_PHOTOS, FaceError, FaceUnavailable, face_matcher
 from app.services.geocoding import geocode_report
 from app.services.mobile_reports import (
@@ -635,6 +636,88 @@ async def upload_photo(
     return {"status": "received"}
 
 
+MAX_AUDIO_BYTES = 5 * 1024 * 1024
+# A case filed now picks up held clips recorded this long before it.
+AUDIO_LOOKBACK = timedelta(minutes=10)
+OPEN_STATUSES = {
+    status_
+    for status_ in ReportStatus
+    if status_ not in {ReportStatus.RESOLVED, ReportStatus.CANCELLED}
+}
+
+
+def _attach_audio(db: AsyncSession, report: Report, actor_id: int, key: str, at: datetime) -> None:
+    db.add(
+        ReportHistory(
+            report_id=report.id,
+            actor_type="USER",
+            actor_id=actor_id,
+            event="AUDIO_ADDED",
+            new_status=report.status.value,
+            event_metadata={"key": key, "type": "audio/mp4", "recorded_at": at.isoformat()},
+        )
+    )
+
+
+async def _claim_held_audio(
+    db: AsyncSession, report: Report, user_id: int, actor_id: int
+) -> list[str]:
+    """Moves this caller's recent held clips onto the case they just filed; returns their keys."""
+    held = settings.upload_dir / "audio" / "held" / str(user_id)
+    if not held.is_dir():
+        return []
+    claimed = []
+    cutoff = datetime.now(UTC) - AUDIO_LOOKBACK
+    for path in sorted(held.glob("*.m4a")):
+        at = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+        if at < cutoff:
+            continue
+        path.rename(settings.upload_dir / "audio" / path.name)
+        _attach_audio(db, report, actor_id, path.name, at)
+        claimed.append(path.name)
+    return claimed
+
+
+@router.post(
+    "/api/v1/audio",
+    status_code=status.HTTP_201_CREATED,
+    summary="Store a chunk of background audio",
+)
+async def upload_audio(
+    background: BackgroundTasks,
+    audio: UploadFile = File(...),
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str]:
+    """Recorded while the app is open. Goes to the caller's open case, or is held for the next one."""
+    data = await audio.read(MAX_AUDIO_BYTES + 1)
+    # MPEG-4 audio (AAC in .m4a) from both phones: the `ftyp` box comes first.
+    if len(data) > MAX_AUDIO_BYTES or data[4:8] != b"ftyp":
+        raise HTTPException(status_code=400, detail="Send one .m4a clip under 5 MB.")
+    user_id = principal.user.id  # type: ignore[union-attr]
+    key = f"{user_id}-{uuid.uuid4().hex}.m4a"
+    report = await db.scalar(
+        select(Report)
+        .where(Report.user_id == user_id, Report.status.in_(OPEN_STATUSES))
+        .order_by(Report.created_at.desc())
+        .limit(1)
+    )
+    folder = settings.upload_dir / "audio"
+    if report is None:
+        folder = folder / "held" / str(user_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / key).write_bytes(data)
+    if report is None:
+        return {"status": "held"}
+    _attach_audio(db, report, principal.account.id, key, datetime.now(UTC))
+    await db.commit()
+    await realtime_hub.office_event(
+        report.office_id, {"type": "report.audio", "report_id": report.public_id}
+    )
+    background.add_task(analyze_audio, report.public_id, key)
+    return {"status": "attached"}
+
+
 async def _find(db: AsyncSession, report_id: str, user_id: int) -> Report:
     """Accepts either the reference code or the `rpt_<id>` the app was handed."""
     report = None
@@ -766,6 +849,7 @@ async def submit_report(
         ]
     )
     await link_stream(db, report, payload.stream_id, payload.stream_token)
+    claimed_audio = await _claim_held_audio(db, report, user_id, principal.account.id)
     await db.commit()
     await db.refresh(report)
     await db.refresh(report, ["office", "assigned_officer"])
@@ -777,6 +861,8 @@ async def submit_report(
     )
     if payload.latitude is not None and payload.longitude is not None:
         background.add_task(geocode_report, report.public_id, latitude, longitude)
+    for key in claimed_audio:
+        background.add_task(analyze_audio, report.public_id, key)
     return to_app_report(report)
 
 

@@ -166,3 +166,70 @@ async def test_caller_sees_officer_distance_while_responding(client, db):
     assert shared.status_code == 204
     view = (await client.get(f"{APP}/reports/{filed['id']}", headers=auth(caller))).json()
     assert 1.0 < view["responder_distance_km"] < 2.0
+
+
+M4A = b"\x00\x00\x00\x20ftypM4A " + b"0" * 2000
+
+
+async def test_background_audio_held_then_attached(client, db, tmp_path, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "upload_dir", tmp_path)
+    await roster(db)
+    caller = await sign_in(client, identifier="+919876543210")
+    clip = {"audio": ("a.m4a", M4A, "audio/mp4")}
+    bad = await client.post(f"{APP}/audio", headers=auth(caller), files={"audio": ("a", b"x" * 50)})
+    assert bad.status_code == 400
+    held = await client.post(f"{APP}/audio", headers=auth(caller), files=clip)
+    assert held.json() == {"status": "held"}
+    body = {**SUBMISSION, "latitude": 16.5062, "longitude": 80.648}
+    filed = (await client.post(f"{APP}/reports", headers=auth(caller), json=body)).json()
+    live = await client.post(f"{APP}/audio", headers=auth(caller), files=clip)
+    assert live.json() == {"status": "attached"}
+    officer = auth(await login(client, "officer"))
+    rid = await public_id(client, officer, filed["reference_code"])
+    clips = (await client.get(f"{OFFICER}/reports/{rid}/audio", headers=officer)).json()
+    assert len(clips) == 2
+    got = await client.get(f"{OFFICER}/reports/{rid}/audio/{clips[0]['id']}", headers=officer)
+    assert got.status_code == 200 and got.content == M4A
+
+
+async def test_audio_distress_raises_priority_once(client, db, tmp_path, monkeypatch):
+    from sqlalchemy import select
+
+    from app.core.config import settings
+    from app.db import SessionLocal
+    from app.models import Report, ReportHistory
+    from app.services import audio_analysis
+    from app.services.audio_analysis import RAISED
+
+    monkeypatch.setattr(settings, "upload_dir", tmp_path)
+    monkeypatch.setattr(settings, "audio_analysis_enabled", True)
+    scores = iter([{"scream": 0.01, "fear": 0.1}, {"scream": 0.95, "fear": 0.8}])
+
+    async def fake_fetch(key):
+        return {**next(scores), "transcript": "help"}
+
+    monkeypatch.setattr(audio_analysis, "_fetch", fake_fetch)
+    await roster(db)
+    caller, _ = await app_report(client)
+    async with SessionLocal() as s:
+        before = (await s.scalar(select(Report))).priority
+    for _ in range(2):
+        sent = await client.post(
+            f"{APP}/audio", headers=auth(caller), files={"audio": ("a.m4a", M4A, "audio/mp4")}
+        )
+        assert sent.json() == {"status": "attached"}
+
+    async with SessionLocal() as s:
+        report = await s.scalar(select(Report))
+        rows = (
+            await s.scalars(select(ReportHistory).where(ReportHistory.report_id == report.id))
+        ).all()
+    assert report.priority == RAISED.get(before, before)
+    assert [r.event for r in rows].count("AUDIO_DISTRESS") == 1
+    clips = [r for r in rows if r.event == "AUDIO_ADDED"]
+    assert [c.event_metadata["analysis"]["distress"] for c in clips] == [
+        {"scream": False, "fear": False},
+        {"scream": True, "fear": True},
+    ]
