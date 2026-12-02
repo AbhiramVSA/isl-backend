@@ -12,6 +12,7 @@ from. What differs is the dialect — see `app/services/mobile_reports.py`.
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 import uuid
@@ -70,8 +71,8 @@ from app.schemas_mobile import (
     StationListResponse,
     StationResponse,
 )
+from app.services.face_auth import ENROLL_PHOTOS, FaceError, FaceUnavailable, face_matcher
 from app.services.geocoding import geocode_report
-from app.services.face_auth import FaceError, FaceUnavailable, face_matcher
 from app.services.mobile_reports import (
     PRIORITY_BY_SEVERITY,
     new_reference_code,
@@ -83,6 +84,7 @@ from app.services.routing_service import haversine_km, routing_service
 from app.services.stream_media import link_stream
 from app.services.transcription import model_status, transcribe_video
 
+log = logging.getLogger(__name__)
 router = APIRouter(tags=["Equal mobile app"])
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".webm"}
@@ -445,16 +447,23 @@ async def face_status(principal: Principal = Depends(require_user)) -> dict[str,
 
 @router.post("/api/v1/auth/face", summary="Register this caller's face for sign-in")
 async def face_enroll(
-    photo: UploadFile = File(...),
+    photos: list[UploadFile] = File(...),
     principal: Principal = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, bool]:
-    image = await _face_bytes(photo)
+    """Takes the guided scan's photos: straight on, then turned a little each way."""
+    if len(photos) != ENROLL_PHOTOS:
+        raise HTTPException(
+            status_code=400, detail=f"Registering a face takes {ENROLL_PHOTOS} photos."
+        )
+    images = [await _face_bytes(photo) for photo in photos]
     matcher = _matcher()
     try:
-        face_id = await matcher.enroll(principal.account.id, image)
+        face_id = await matcher.enroll(principal.account.id, images)
     except FaceError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    except FaceUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
     previous = principal.account.face_id
     principal.account.face_id = face_id
     db.add(
@@ -466,11 +475,23 @@ async def face_enroll(
             target_id=str(principal.account.id),
         )
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except Exception:
+        # Nothing points at the new faces; don't leave them in the collection.
+        await _forget_quietly(matcher, face_id)
+        raise
     # Only now: deleting first would leave the account pointing at no face if the commit failed.
     if previous:
-        await matcher.forget(previous)
+        await _forget_quietly(matcher, previous)
     return {"enrolled": True}
+
+
+async def _forget_quietly(matcher, face_ref: str) -> None:
+    try:
+        await matcher.forget(face_ref)
+    except (FaceError, FaceUnavailable):
+        log.warning("could not remove stored face %s", face_ref)
 
 
 @router.delete("/api/v1/auth/face", status_code=204, summary="Remove face sign-in")
@@ -478,7 +499,10 @@ async def face_remove(
     principal: Principal = Depends(require_user), db: AsyncSession = Depends(get_db)
 ) -> None:
     if principal.account.face_id:
-        await _matcher().forget(principal.account.face_id)
+        try:
+            await _matcher().forget(principal.account.face_id)
+        except (FaceError, FaceUnavailable) as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         principal.account.face_id = None
         await db.commit()
 
@@ -490,7 +514,8 @@ async def face_login(
     db: AsyncSession = Depends(get_db),
 ) -> LoginResponse:
     """1:1 check against the face enrolled on `identifier`; the phone remembers which one."""
-    key = _require_identifier(identifier)
+    # Its own counter: bad photos must not lock the caller out of their passcode too.
+    key = "face:" + _require_identifier(identifier)
     _check_lock(key)
     image = await _face_bytes(photo)
     account = await _account_for(db, identifier)
@@ -501,6 +526,8 @@ async def face_login(
         ok = await matcher.matches(account.id, account.face_id, image)
     except FaceError:
         ok = False
+    except FaceUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
     if not ok:
         raise _failed(key, FACE_REJECTED)
     _failures.pop(key, None)
