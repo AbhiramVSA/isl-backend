@@ -6,6 +6,8 @@ from test_mobile_app import SUBMISSION, sign_in
 from test_roles import login, roster
 from test_workflow import create_report, register_and_login
 
+from app.core.config import settings
+
 OFFICER = "/api/v1/officer"
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 2000
 
@@ -21,6 +23,19 @@ async def app_report(client, phone="+919876543210", client_id="01J8ZC4K7M2N3P4Q5
 async def public_id(client, officer, ref):
     items = (await client.get(f"{OFFICER}/reports", headers=officer)).json()["items"]
     return next(i["public_id"] for i in items if i.get("reference_code") == ref)
+
+
+async def test_browsers_may_send_put_from_the_console(client):
+    preflight = await client.options(
+        f"{OFFICER}/me/duty",
+        headers={
+            "Origin": settings.cors_origin_list[0],
+            "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+    assert preflight.status_code == 200, preflight.text
+    assert "PUT" in preflight.headers["access-control-allow-methods"].split(", ")
 
 
 async def test_duty_and_assignable_order(client, db):
@@ -230,6 +245,6 @@ async def test_audio_distress_raises_priority_once(client, db, tmp_path, monkeyp
     assert [r.event for r in rows].count("AUDIO_DISTRESS") == 1
     clips = [r for r in rows if r.event == "AUDIO_ADDED"]
     assert [c.event_metadata["analysis"]["distress"] for c in clips] == [
-        {"scream": False, "fear": False},
-        {"scream": True, "fear": True},
+        {"scream": False, "fear": False, "keywords": False, "composite": False},
+        {"scream": True, "fear": True, "keywords": False, "composite": False},
     ]

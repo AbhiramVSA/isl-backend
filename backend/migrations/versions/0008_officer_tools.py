@@ -14,6 +14,9 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # 0001_initial creates the current models, so a fresh database already has this.
+    if "duty_status" in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("officers")}:
+        return
     with op.batch_alter_table("officers") as batch:
         batch.add_column(
             sa.Column("duty_status", sa.String(16), nullable=False, server_default="on_duty")

@@ -10,7 +10,9 @@ from app.db import get_db
 from app.dependencies import Principal, require_user
 from app.models import AuditLog, Report, ReportHistory, ReportLocation, ReportMedia
 from app.schemas import LocationCreate, LocationOut, ReportCreate, ReportOut
+from app.services import fcm
 from app.services.geocoding import geocode_report
+from app.services.mobile_reports import SEVERITY_BY_PRIORITY
 from app.services.realtime import realtime_hub
 from app.services.reports import REPORT_LOAD, create_report, get_report
 
@@ -36,6 +38,16 @@ async def create(
     report = await create_report(db, principal.user.id, data, principal.account.id)  # type: ignore[union-attr]
     await realtime_hub.office_event(
         report.office_id, {"type": "report.created", "report_id": report.public_id}
+    )
+    background.add_task(
+        fcm.notify_office_officers,
+        report.office_id,
+        f"New {SEVERITY_BY_PRIORITY[report.priority]} report",
+        # Web reports carry no reference code; the console shows them by this short id.
+        f"{report.reference_code or report.public_id[:8]}: {report.title or report.category}",
+        {"type": "new_report", "report_id": report.public_id},
+        duty=("on_duty", "break"),
+        channel_id=fcm.EMERGENCY_ALERTS,
     )
     background.add_task(geocode_report, report.public_id, data.latitude, data.longitude)
     return report

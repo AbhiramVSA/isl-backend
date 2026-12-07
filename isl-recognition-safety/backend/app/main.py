@@ -26,6 +26,8 @@ async def lifespan(app: FastAPI):
     for k, v in h["models"].items():
         log.info("model %-9s loaded=%s %s", k, v["loaded"], v.get("error") or "")
     log.info("device=%s llm=%s", h["device"], h["llm"])
+    if settings.audio_preload:
+        audio.warm_up()
     yield
 
 
@@ -39,7 +41,8 @@ app.include_router(audio.router)
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return state.health()
+    # Under its own key: clients read "status" and "models" as sign recognition readiness.
+    return {**state.health(), "audio": audio.health()}
 
 
 @app.get("/api/models")

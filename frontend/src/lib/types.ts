@@ -27,8 +27,74 @@ export type PipelineJob = { pipeline: 'audio' | 'sign'; name: string; target: st
 export type FailedJob = PipelineJob & { report_id: string; reference_code: string | null; report_title: string | null };
 export const pipelineStatusLabel: Record<PipelineStatus, string> = { not_run: 'Not run', running: 'Running…', done: 'Done', failed: 'Failed' };
 export const pipelineStatusClass: Record<PipelineStatus, string> = { not_run: 'off', running: 'normal', done: 'ok', failed: 'critical' };
+
+// --- voice detection and pipeline dashboard (backend/app/api/pipelines.py) ---
+export type DistressLevel = 'critical' | 'elevated' | 'low' | 'none';
+/** Which signals crossed their threshold. */
+export type DistressFlags = Partial<Record<'scream' | 'fear' | 'keywords' | 'composite', boolean>>;
+/** Runs count over all time and every attempt counts, except the `_24h` fields. */
+export type PipelineTotals = {
+  total_runs: number; done: number; failed: number; running: number; success_rate: number; avg_ms: number | null;
+  audio_clips: number; audio_analyzed: number; distress_alerts: number; sign_transcriptions: number; runs_24h: number; distress_24h: number;
+};
+export type PipelineBreakdown = { total: number; done: number; failed: number; running: number; avg_ms: number | null };
+/** `bucket` is the start of the hour or day, in UTC. */
+export type TimelineBucket = { bucket: string; audio_runs: number; sign_runs: number; failed: number; distress_alerts: number };
+export type TopLabel = { label: string; count: number; max_score: number };
+export type TopKeyword = { keyword: string; count: number };
+export type PipelineConfig = { audio_analysis_enabled: boolean; audio_scream_threshold: number; audio_fear_threshold: number; audio_distress_threshold: number };
+export type AudioModelHealth = { name?: string; loaded?: boolean; error?: string | null };
+export type ServiceHealth = {
+  reachable: boolean; audio_status: string; device: string | null; models: Record<string, AudioModelHealth>;
+  last_inference_ms: number | null; sign_model_loaded: boolean; error: string | null;
+};
+/** `days` is the window the timeline and the top lists cover. */
+export type PipelineOverview = {
+  days: number; totals: PipelineTotals; by_pipeline: Record<'audio' | 'sign', PipelineBreakdown>; timeline: TimelineBucket[];
+  top_sounds: TopLabel[]; top_emotions: TopLabel[]; top_keywords: TopKeyword[]; config: PipelineConfig; service_health: ServiceHealth;
+};
+export type DashboardJob = FailedJob & { distress_level: string | null; distress_score: number | null };
+export type JobPage = { items: DashboardJob[]; total: number };
+export type AudioWindow = {
+  start_s: number; end_s: number; rms: number; db: number; voiced: boolean; scream: number; fear: number;
+  top_sound: string | null; top_sound_score: number;
+};
+/** What the recognition service says about one clip. Clips scored by an older version lack the optional fields. */
+export type AudioAnalysis = {
+  scream: number; fear: number; transcript: string; distress?: DistressFlags;
+  distress_score?: number | null; distress_level?: string; triggers?: string[]; keywords?: string[]; keyword_score?: number; language?: string | null;
+  sounds?: Record<string, number>; emotion?: Record<string, number>; seconds?: number | null; voiced_seconds?: number; speech_ratio?: number | null;
+  peak_db?: number | null; avg_rms?: number; windows?: AudioWindow[]; models?: Record<string, string>; model_errors?: Record<string, string>;
+};
+/** A null `distress_score` means the clip was scored before the service sent a combined score. */
+export type VoiceAlert = {
+  history_id: number; report_id: string; reference_code: string | null; report_title: string | null; report_priority: Priority; report_status: ReportStatus;
+  office_name: string; recorded_at: string; scream: number; fear: number; distress: DistressFlags; distress_score: number | null; distress_level: string;
+  triggers: string[]; keywords: string[]; language: string | null; transcript: string; sounds: Record<string, number>; emotion: Record<string, number>;
+  seconds: number | null; speech_ratio: number | null; peak_db: number | null; windows: AudioWindow[]; priority_escalated: boolean;
+};
+/** Critical distress heard on the phone of a caller with no open report. The last report is null when they have none. */
+export type AmbientAlert = {
+  key: string; user_id: number; detected_at: string; distress_level: string; distress_score: number | null; scream: number | null; fear: number | null;
+  keywords: string[]; transcript: string; last_report_id: string | null; last_reference_code: string | null;
+  reporter_name: string | null; reporter_phone: string | null; safety_needs: string[]; has_audio: boolean;
+};
+/** The live event leaves out who the caller is; the list endpoint adds it. */
+export type AmbientEvent = Omit<AmbientAlert, 'reporter_name' | 'reporter_phone' | 'safety_needs' | 'has_audio'>;
+export const needLabel: Record<string, string> = { deaf: 'Deaf', hard_of_hearing: 'Hard of hearing', blind: 'Blind', low_vision: 'Low vision', non_speaking: 'Cannot speak', wheelchair: 'Wheelchair user' };
+/** backend/app/api/system.py. `free_gb` is null when the folder is missing. */
+export type FolderHealth = { writable: boolean; free_gb: number | null };
+export type SystemHealth = {
+  checked_at: string; database: { ok: boolean; latency_ms: number }; recognition: ServiceHealth;
+  push: { configured: boolean; project_id_set: boolean; active_tokens_total: number };
+  storage: { uploads: FolderHealth; recordings: FolderHealth }; livekit: { configured: boolean };
+};
+export type VoiceTestResult = { analysis: AudioAnalysis; distress: DistressFlags; latency_ms: number };
+
 /** Re-queues one pipeline on one clip or video; the server answers 202 and pushes pipeline.updated. */
 export const rerunPath = (reportId: string, job: Pick<PipelineJob, 'pipeline' | 'target'>) => `/officer/reports/${reportId}/pipelines/${job.pipeline}/${encodeURIComponent(job.target)}`;
+export type NotificationStatus = { fcm_configured: boolean; active_tokens: number; project_id_set: boolean };
+export type PushResult = { sent: number; failed: number; skipped_unconfigured: boolean; deactivated: number };
 export interface Related { nearby: (Report & { distance_km: number })[]; same_user: Report[]; same_office: Report[] }
 
 export const statusLabel: Record<ReportStatus, string> = {

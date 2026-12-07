@@ -269,3 +269,31 @@ class AdminOfficerCreate(BaseModel):
 class PriorityUpdate(BaseModel):
     priority: Priority
     reason: str = Field(min_length=3, max_length=500)
+
+
+class DeviceTokenIn(BaseModel):
+    """A phone's FCM registration token."""
+
+    token: str = Field(min_length=1, max_length=512)
+    platform: str = Field(default="android", min_length=1, max_length=20)
+    device_name: str | None = None
+    app_version: str | None = None
+
+
+class DeviceTokenRemove(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+class DeviceRegistered(BaseModel):
+    registered: bool = True
+    fcm_configured: bool
+
+
+class NotificationStatus(BaseModel):
+    fcm_configured: bool
+    active_tokens: int
+
+
+class OfficerNotificationStatus(NotificationStatus):
+    # Tells "no Firebase project" apart from "the service account is missing or unusable".
+    project_id_set: bool

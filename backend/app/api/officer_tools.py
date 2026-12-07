@@ -1,10 +1,10 @@
-"""Officer tools beyond the report workflow: duty status, position, handover, escalation,
-merging duplicate reports, and scene photos from the caller."""
+"""Officer tools beyond the report workflow: duty status, position, push notifications, handover,
+escalation, merging duplicate reports, and scene photos from the caller."""
 
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -14,8 +14,10 @@ from app.api.officer_reports import authorize
 from app.core.config import settings
 from app.core.permissions import Permission
 from app.db import get_db
-from app.dependencies import Principal, audit, require_officer
+from app.dependencies import Principal, audit, require_officer, token_to_remove
 from app.models import Officer, Report, ReportHistory, ReportStatus
+from app.schemas import DeviceRegistered, DeviceTokenIn, OfficerNotificationStatus
+from app.services import fcm
 from app.services.realtime import realtime_hub
 from app.services.reports import get_report, history
 
@@ -90,6 +92,55 @@ async def share_location(
         await realtime_hub.user_event(
             report.user_id, {"type": "report.updated", "report_id": report.public_id}
         )
+
+
+# --- push notifications -----------------------------------------------------
+
+
+@router.post(
+    "/devices/fcm-token", response_model=DeviceRegistered, summary="Register my device for push"
+)
+async def register_device(
+    payload: DeviceTokenIn,
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> DeviceRegistered:
+    await fcm.register_token(db, principal.account.id, **payload.model_dump())
+    return DeviceRegistered(fcm_configured=fcm.is_configured())
+
+
+@router.delete("/devices/fcm-token", summary="Stop push to my device")
+async def remove_device(
+    token: str = Depends(token_to_remove),
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, bool]:
+    await fcm.remove_token(db, principal.account.id, token)
+    return {"removed": True}
+
+
+@router.get(
+    "/notifications/status",
+    response_model=OfficerNotificationStatus,
+    summary="Whether pushes can reach my devices",
+)
+async def notification_status(
+    principal: Principal = Depends(require_officer), db: AsyncSession = Depends(get_db)
+) -> OfficerNotificationStatus:
+    return OfficerNotificationStatus(
+        fcm_configured=fcm.is_configured(),
+        active_tokens=await fcm.active_token_count(db, principal.account.id),
+        project_id_set=fcm.project_id_set(),
+    )
+
+
+@router.post(
+    "/notifications/test", response_model=fcm.SendResult, summary="Send a test push to my devices"
+)
+async def test_notification(principal: Principal = Depends(require_officer)) -> fcm.SendResult:
+    return await fcm.notify_account(
+        principal.account.id, "Test notification", "Push notifications work.", {"type": "test"}
+    )
 
 
 # --- shift handover ---------------------------------------------------------
@@ -202,6 +253,7 @@ MERGED_MESSAGE = (
 async def merge(
     public_id: str,
     data: MergeRequest,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
@@ -258,6 +310,15 @@ async def merge(
         duplicate.user_id,
         {"type": "report.message", "report_id": public_id, "text": MERGED_MESSAGE},
     )
+    background.add_task(
+        fcm.notify_caller,
+        duplicate,
+        f"Message from {officer.name}",
+        MERGED_MESSAGE,
+        "responder_message",
+        "report_chat",
+        channel_id=fcm.RESPONDER_MESSAGES,
+    )
     return {"status": "merged"}
 
 
@@ -271,6 +332,7 @@ async def merged_children(db: AsyncSession, report: Report) -> list[Report]:
 @router.post("/reports/{public_id}/photo-request", status_code=201, summary="Ask for a photo")
 async def request_photo(
     public_id: str,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
@@ -287,6 +349,14 @@ async def request_photo(
     await db.commit()
     await realtime_hub.user_event(
         report.user_id, {"type": "report.photo_requested", "report_id": public_id}
+    )
+    background.add_task(
+        fcm.notify_caller,
+        report,
+        "An officer is asking for a photo",
+        "Open your report to send a photo of the scene, if it is safe.",
+        "photo_request",
+        channel_id=fcm.EMERGENCY_ALERTS,
     )
     return {"status": "requested"}
 

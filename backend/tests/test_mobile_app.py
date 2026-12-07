@@ -198,7 +198,7 @@ async def test_a_stored_token_can_be_checked(client):
 
 async def test_health_reports_whether_signing_will_work(client):
     """The app reads model_loaded before it lets anyone record. The console's
-    own /health answers {"status": "ok"} and would fail the app's parser."""
+    own /health answers {"status": "ok", "db": "ok"} and would fail the app's parser."""
     response = await client.get("/app/health")
 
     assert response.status_code == 200
@@ -390,7 +390,7 @@ async def test_the_consoles_own_routes_are_untouched(client):
     assert console.status_code == 401  # authentication, not a 404 or a 422
 
     console_health = await client.get("/health")
-    assert console_health.json() == {"status": "ok"}
+    assert console_health.json() == {"status": "ok", "db": "ok"}
 
 
 class _FakeHealthClient:

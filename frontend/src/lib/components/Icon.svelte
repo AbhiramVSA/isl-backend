@@ -34,6 +34,13 @@
     assign: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM19 8v6M22 11h-6',
     field: 'M3 11 21 3l-8 18-2-8-8-2z',
     cards: 'M4 7h12v14H4zM8 3h12v14',
+    mic: 'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3M8 22h8',
+    upload: 'M12 16V4M7 9l5-5 5 5M5 21h14',
+    send: 'M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z',
+    message: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z',
+    lock: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4',
+    play: 'M6 4l14 8-14 8z',
+    stop: 'M6 6h12v12H6z',
     sign: 'M18 11V6a2 2 0 0 0-4 0M14 10V4a2 2 0 0 0-4 0v2M10 10.5V6a2 2 0 0 0-4 0v8M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-6-2.4l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15'
   } as const;
   export type IconName = keyof typeof paths;

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,11 +51,13 @@ class Settings(BaseSettings):
     ollama_url: str = "http://localhost:11434"
     llm_timeout_s: float = 20.0
 
-    # Caller audio distress scoring (Hugging Face ids; weights download on first request)
+    # Caller audio distress scoring (Hugging Face ids; weights download on first request, or at startup with audio_preload)
     audio_sound_model: str = "MIT/ast-finetuned-audioset-10-10-0.4593"
     audio_emotion_model: str = "Dpngtm/wav2vec2-emotion-recognition"
     audio_speech_model: str = "openai/whisper-small"
     audio_max_mb: int = 10
+    audio_preload: bool = False
+    audio_window_seconds: int = Field(5, ge=1, le=10)  # the sound model reads at most ~10 s
 
     # Uploads
     max_upload_mb: int = 200
