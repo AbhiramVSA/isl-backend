@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,7 @@ from app.models import (
     Role,
     User,
 )
+from app.schemas import DeviceTokenRemove
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -65,6 +66,7 @@ async def member_office_ids(db: AsyncSession, officer: Officer | None) -> tuple[
             OfficeMembership.active.is_(True),
             Office.active.is_(True),
         )
+        .order_by(OfficeMembership.id)  # the first one counts as the officer's primary office
     )
     return tuple(ids.all())
 
@@ -151,6 +153,18 @@ def audit(
         ip_address=request.client.host if request and request.client else None,
         audit_metadata=metadata or {},
     )
+
+
+def token_to_remove(
+    payload: DeviceTokenRemove | None = None, token: str | None = Query(default=None)
+) -> str:
+    """Not every HTTP client can send a body with DELETE, so the query works too."""
+    value = payload.token if payload else token
+    if not value:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Send the device token."
+        )
+    return value
 
 
 require_user = require_roles(Role.USER)

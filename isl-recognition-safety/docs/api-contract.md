@@ -17,9 +17,11 @@ Backend: FastAPI on `http://localhost:8000`. In development the Vite dev server 
     "stgcnpp": {"loaded": true, "error": null, "vocab_size": 60, "license": "Apache-2.0", "name": "ST-GCN++ NTU-60 (pyskl)"},
     "holistic": {"loaded": true, "error": null, "name": "MediaPipe HolisticLandmarker"}
   },
-  "llm": {"provider": "anthropic" | "ollama" | "none", "available": true, "model": "claude-opus-5", "error": null}
+  "llm": {"provider": "anthropic" | "ollama" | "none", "available": true, "model": "claude-opus-5", "error": null},
+  "audio": <same body as GET /api/audio/health>
 }
 ```
+`status` and `models` describe sign recognition only; the audio models never change them.
 
 ### `GET /api/models`
 Returns model cards: `{ "hwgat": {"name","vocab": [...2002 words], "dataset","license","reported_accuracy","limitations"}, "include": {...}, "stgcnpp": {...}, "safety_lexicon": {"HELP": ["Help [VEB]"], ...} }`
@@ -40,6 +42,40 @@ Runs the whole pipeline on an uploaded video server-side (landmarks extracted on
     "safety_events": [ <SafetyEvent> ],
     "landmark_frames": [ {"t_ms": 0, "pose": [[x,y,z,vis]...33] | null, "left_hand": [[x,y,z]...21] | null, "right_hand": ... } ]  // for overlay playback; optional, may be downsampled
   }
+}
+```
+
+### `GET /api/audio/health`
+Never loads a model. `cold`: not all loaded yet. `degraded`: a model failed to load or failed on its last clip.
+```json
+{
+  "status": "ready" | "cold" | "degraded",
+  "device": "cuda" | "cpu",
+  "models": {"sounds": {"name": "...", "loaded": true, "error": null}, "emotion": {...}, "speech": {...}},
+  "last_inference_ms": 3400 | null
+}
+```
+
+### `POST /api/audio/analyze` (multipart, field `file`)
+Scores one caller clip (`ISL_AUDIO_MAX_MB`, default 10). 400: empty, too large or unreadable. 503: none of the three models loaded.
+```jsonc
+{
+  "scream": 0.41, "fear": 0.62,                    // peak over windows, 0-1
+  "sounds": {"Screaming": 0.41}, "emotion": {"fearful": 0.62, "angry": 0.2},
+  "transcript": "Help me, he has a knife.",
+  "language": "english" | null,                    // Whisper's name for it
+  "keywords": ["help", "knife"],                   // English names, whatever language was spoken
+  "keyword_score": 1.0,
+  "distress_score": 0.97,
+  "distress_level": "critical" | "elevated" | "low" | "none",   // from 0.7, 0.4, 0.15
+  "triggers": ["scream", "fear", "keyword:help", "keyword:knife"],  // or "sound:Crying, sobbing"
+  "seconds": 12.0,
+  "voiced_seconds": 7.4, "speech_ratio": 0.617,    // time above the silence level; loud noise counts too
+  "peak_db": -3.6, "avg_rms": 0.093,               // dBFS of the loudest sample, -80 to 0; RMS of the clip
+  "windows": [{"start_s": 0.0, "end_s": 5.0, "rms": 0.09, "db": -20.6, "voiced": true, "scream": 0.41, "fear": 0.62,
+               "top_sound": "Speech" | null, "top_sound_score": 0.9}],
+  "models": {"sounds": "...", "emotion": "...", "speech": "..."},   // only those that loaded
+  "model_errors": {}                               // a model listed here may have missed distress: its 0 is not "calm"
 }
 ```
 

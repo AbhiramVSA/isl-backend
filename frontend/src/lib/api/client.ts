@@ -43,15 +43,31 @@ export function qs(params: Record<string, string | number | boolean | null | und
   return text ? `?${text}` : '';
 }
 
-/** Fetch an authenticated file and hand it to the browser as a download. */
-export async function download(path: string, fallbackName: string): Promise<void> {
+/** GET a file with the session's token, refreshing it once if it has expired. */
+async function fetchFile(path: string, failure: string): Promise<Response> {
   const send = () => fetch(`${base}${path}`, { headers: auth.accessToken ? { Authorization: `Bearer ${auth.accessToken}` } : {} });
   let response: Response;
   try { response = await send(); if (response.status === 401 && await refreshAccess()) response = await send(); }
   catch { throw new FriendlyError('Connection lost. Check your network and try again.', 0); }
-  if (!response.ok) { const body = await response.json().catch(() => ({})); throw new FriendlyError(body.detail || 'The download could not be prepared.', response.status); }
+  if (!response.ok) { const body = await response.json().catch(() => ({})); throw new FriendlyError(body.detail || failure, response.status); }
+  return response;
+}
+
+/** An authenticated file as an object URL. The caller revokes it. */
+export async function fileUrl(path: string, failure = 'This file could not be opened.'): Promise<string> {
+  return URL.createObjectURL(await (await fetchFile(path, failure)).blob());
+}
+
+/** Fetch an authenticated file and hand it to the browser as a download. */
+export async function download(path: string, fallbackName: string): Promise<void> {
+  const response = await fetchFile(path, 'The download could not be prepared.');
   const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1] ?? fallbackName;
-  const url = URL.createObjectURL(await response.blob());
+  saveBlob(await response.blob(), name);
+}
+
+/** Hand a file made in the page to the browser as a download. */
+export function saveBlob(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
   const link = Object.assign(document.createElement('a'), { href: url, download: name });
   document.body.append(link); link.click(); link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);

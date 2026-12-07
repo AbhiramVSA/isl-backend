@@ -7,17 +7,20 @@
   import { auth } from '$lib/auth.svelte';
   import { loadProfile } from '$lib/api/client';
   import { signOut } from '$lib/session';
-  import { connection, sosAlerts } from '$lib/realtime.svelte';
+  import { connection, sosAlerts, voiceAlerts } from '$lib/realtime.svelte';
   import { duty, dutyLabel, type DutyStatus } from '$lib/officer.svelte';
   import { toast } from '$lib/toast.svelte';
   import Icon, { type IconName } from '$lib/components/Icon.svelte';
+  import QuickFind from '$lib/components/QuickFind.svelte';
   import Toaster from '$lib/components/Toaster.svelte';
   import type { Permission } from '$lib/types';
 
   let { children } = $props();
   let online = $state(true);
+  let shortcutKey = $state('Ctrl K');
   let updateReady = $state(false);
   let menuOpen = $state(false);
+  let finding = $state(false);
   let serviceWorkerRegistration = $state<ServiceWorkerRegistration | null>(null);
   const publicPage = $derived(page.url.pathname === '/login');
 
@@ -28,6 +31,7 @@
       { href: '/reports', label: 'Report queue', icon: 'queue', show: ['reports.view'] },
       { href: '/map', label: 'Live map', icon: 'map', show: ['reports.view'], exact: true },
       { href: '/history', label: 'History', icon: 'history', show: ['reports.view'], exact: true },
+      { href: '/voice', label: 'Voice detection', icon: 'mic', show: ['reports.view'], exact: true },
       { href: '/processing', label: 'Processing', icon: 'refresh', show: ['reports.view'], exact: true },
       { href: '/field', label: 'Field view', icon: 'field', show: ['reports.respond'], exact: true },
       { href: '/phrases', label: 'Phrase cards', icon: 'cards', show: ['reports.respond'], exact: true }
@@ -46,6 +50,10 @@
   const visibleGroups = $derived(
     groups.map((group) => ({ ...group, items: group.items.filter((item) => auth.canAny(...item.show)) })).filter((group) => group.items.length)
   );
+  const findable = $derived([
+    ...visibleGroups.flatMap((group) => group.items.map(({ href, label, icon }) => ({ href, label, icon, group: group.label }))),
+    { href: '/profile', label: 'Profile and alerts', icon: 'user' as const, group: 'Your account' }
+  ]);
   const mobileItems: NavItem[] = [
     { href: '/dashboard', label: 'Overview', icon: 'overview', show: [], exact: true },
     { href: '/field', label: 'My cases', icon: 'field', show: [], exact: true },
@@ -59,11 +67,12 @@
   }
   const initials = $derived((auth.name ?? 'E').split(/\s+/).map((part) => part[0]).slice(0, 2).join('').toUpperCase());
 
-  afterNavigate(() => { menuOpen = false; if (page.url.pathname === '/dashboard' || page.url.pathname === '/reports') sosAlerts.seen(); });
+  afterNavigate(() => { menuOpen = false; if (page.url.pathname === '/dashboard' || page.url.pathname === '/reports') sosAlerts.seen(); if (page.url.pathname === '/voice') voiceAlerts.seen(); });
   // Looking at the queue counts as having seen what arrived.
   $effect(() => {
     const onQueue = page.url.pathname === '/dashboard' || page.url.pathname === '/reports';
-    const clear = () => { if (onQueue && !document.hidden) sosAlerts.seen(); };
+    const onVoice = page.url.pathname === '/voice';
+    const clear = () => { if (document.hidden) return; if (onQueue) sosAlerts.seen(); if (onVoice) voiceAlerts.seen(); };
     addEventListener('focus', clear); document.addEventListener('visibilitychange', clear);
     return () => { removeEventListener('focus', clear); document.removeEventListener('visibilitychange', clear); };
   });
@@ -78,6 +87,7 @@
 
   onMount(() => {
     online = navigator.onLine;
+    if (/Mac|iPhone|iPad/.test(navigator.userAgent)) shortcutKey = '⌘K';
     const setOnline = () => online = navigator.onLine;
     addEventListener('online', setOnline); addEventListener('offline', setOnline);
     if (!auth.accessToken && !publicPage) goto('/login');
@@ -125,6 +135,7 @@
 {#if publicPage}
   {@render children()}
 {:else}
+  {#if auth.accessToken}<QuickFind bind:open={finding} pages={findable} />{/if}
   <a class="skip-link" href="#content">Skip to content</a>
   <div class="app-shell" class:menu-open={menuOpen}>
     <header class="mobile-top">
@@ -134,12 +145,13 @@
     {#if menuOpen}<button class="scrim" aria-label="Close menu" onclick={() => menuOpen = false}></button>{/if}
     <aside aria-label="Sidebar">
       <a class="brand" href="/dashboard" aria-label="Equal responder console, AP Police CID"><img class="seal" src="/cid-seal.png" alt="" width="40" height="40" /><span class="brand-text"><strong>Equal</strong><span>AP Police · CID</span></span></a>
+      <button class="find" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" onclick={() => { menuOpen = false; finding = true; }}><Icon name="search" size={16} />Find<kbd>{shortcutKey}</kbd></button>
       <nav aria-label="Main navigation">
         {#each visibleGroups as group (group.label)}
           <div class="nav-group">
             <span>{group.label}</span>
             {#each group.items as item (item.href)}
-              <a href={item.href} class:active={active(item)} aria-current={active(item) ? 'page' : undefined}><Icon name={item.icon} />{item.label}{#if item.href === '/reports' && sosAlerts.unseen}<span class="count" aria-label={`${sosAlerts.unseen} new`}>{sosAlerts.unseen}</span>{/if}</a>
+              <a href={item.href} class:active={active(item)} aria-current={active(item) ? 'page' : undefined}><Icon name={item.icon} />{item.label}{#if item.href === '/reports' && sosAlerts.unseen}<span class="count" aria-label={`${sosAlerts.unseen} new`}>{sosAlerts.unseen}</span>{/if}{#if item.href === '/voice' && voiceAlerts.unseen}<span class="count" aria-label={`${voiceAlerts.unseen} new distress alerts`}>{voiceAlerts.unseen}</span>{/if}</a>
             {/each}
           </div>
         {/each}

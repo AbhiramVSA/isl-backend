@@ -232,7 +232,7 @@ async def test_phone_motion_is_recorded_with_events_and_kept_with_the_report(
         # Out-of-range values are refused without ending the stream.
         ws.send_json({"type": "motion", "samples": [motion(1133.0, a=(0.0, 999.0, 0.0))]})
         assert ws.receive_json()["type"] == "error"
-        time.sleep(0.15)
+        await asyncio.sleep(0.15)
         ws.send_json(frame(1200.0))
         assert ws.receive_json()["type"] == "update"
     stream_id, draft_token = hello["stream_id"], hello["draft_token"]
@@ -287,7 +287,7 @@ async def test_discard_removes_the_motion_track(portal_client, monkeypatch, clie
         ws.send_json(frame(1000.0))
         ws.receive_json()
         ws.send_json({"type": "motion", "samples": [motion(1010.0)]})
-        time.sleep(0.15)
+        await asyncio.sleep(0.15)
         ws.send_json(frame(1200.0))
         ws.receive_json()
     stream_id = hello["stream_id"]

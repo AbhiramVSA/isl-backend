@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
@@ -35,6 +35,7 @@ from app.schemas import (
     RouteOut,
     SafetyProfile,
 )
+from app.services import fcm
 from app.services.google_maps import GoogleMapsError, LatLng, google_maps
 from app.services.realtime import realtime_hub
 from app.services.recordings import recording_file
@@ -123,6 +124,7 @@ async def list_reports(
             or_(
                 Report.category.ilike(term),
                 Report.title.ilike(term),
+                Report.transcript.ilike(term),
                 Report.reporter_name.ilike(term),
                 Report.description.ilike(term),
                 Report.reference_code.ilike(term),
@@ -217,6 +219,64 @@ async def latest_location(
     report = await get_report(db, public_id)
     authorize(report, principal)
     return await latest_location_of(db, report.id)
+
+
+@router.get(
+    "/reports/{public_id}/locations",
+    response_model=list[LocationOut],
+    summary="Get the caller's full chronological location track",
+)
+async def location_track(
+    public_id: str,
+    limit: int = Query(default=500, ge=1, le=2000),
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> list[ReportLocation]:
+    report = await get_report(db, public_id)
+    authorize(report, principal)
+    rows = (
+        await db.scalars(
+            select(ReportLocation)
+            .where(ReportLocation.report_id == report.id)
+            .order_by(ReportLocation.recorded_at.desc(), ReportLocation.id.desc())
+            .limit(limit)
+        )
+    ).all()
+    return list(reversed(rows))
+
+
+@router.get(
+    "/map/tracks",
+    response_model=dict[str, list[LocationOut]],
+    summary="Chronological location tracks for every open report in scope",
+)
+async def map_tracks(
+    limit_per_report: int = Query(default=120, ge=1, le=500),
+    principal: Principal = Depends(require_officer),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, list[LocationOut]]:
+    open_query = select(Report.id, Report.public_id).where(
+        Report.status.not_in([ReportStatus.RESOLVED, ReportStatus.CANCELLED])
+    )
+    if not principal.global_scope:
+        open_query = open_query.where(Report.office_id.in_(principal.member_office_ids))
+    open_rows = (await db.execute(open_query.order_by(Report.created_at.desc()).limit(100))).all()
+    if not open_rows:
+        return {}
+    id_to_public = {row.id: row.public_id for row in open_rows}
+    points = (
+        await db.scalars(
+            select(ReportLocation)
+            .where(ReportLocation.report_id.in_(list(id_to_public)))
+            .order_by(ReportLocation.recorded_at.asc(), ReportLocation.id.asc())
+        )
+    ).all()
+    tracks: dict[str, list[LocationOut]] = {pid: [] for pid in id_to_public.values()}
+    for pt in points:
+        pid = id_to_public.get(pt.report_id)
+        if pid is not None:
+            tracks[pid].append(LocationOut.model_validate(pt))
+    return {pid: pts[-limit_per_report:] for pid, pts in tracks.items() if pts}
 
 
 @router.get(
@@ -430,8 +490,25 @@ async def related(
     return RelatedReports(nearby=nearby, same_user=same_user, same_office=same_office)
 
 
+# What the caller's phone shows at each step: (title, body, notification channel).
+STATUS_PUSH = {
+    "acknowledge": (
+        "Your report was received",
+        "A responder has read your report.",
+        fcm.REPORT_UPDATES,
+    ),
+    "respond": ("Help is on the way", "A unit is on the way to you.", fcm.EMERGENCY_ALERTS),
+    "arrive": ("Responders have arrived", "Responders are at your location.", fcm.EMERGENCY_ALERTS),
+    "resolve": ("Report resolved", "Responders closed your report.", fcm.REPORT_UPDATES),
+}
+
+
 async def apply_action(
-    public_id: str, action: str, principal: Principal, db: AsyncSession
+    public_id: str,
+    action: str,
+    principal: Principal,
+    db: AsyncSession,
+    background: BackgroundTasks,
 ) -> Report:
     if not principal.can(Permission.REPORTS_RESPOND):
         raise HTTPException(status_code=403, detail="Your role cannot respond to reports")
@@ -448,6 +525,16 @@ async def apply_action(
         report.user_id,
         {"type": "report.updated", "report_id": public_id, "status": report.status.value},
     )
+    title, body, channel = STATUS_PUSH[action]
+    background.add_task(
+        fcm.notify_caller,
+        report,
+        title,
+        body,
+        "report_status",
+        channel_id=channel,
+        extra={"status": report.status.value},
+    )
     return report
 
 
@@ -458,10 +545,11 @@ async def apply_action(
 )
 async def acknowledge(
     public_id: str,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> Report:
-    return await apply_action(public_id, "acknowledge", principal, db)
+    return await apply_action(public_id, "acknowledge", principal, db, background)
 
 
 @router.post(
@@ -471,10 +559,11 @@ async def acknowledge(
 )
 async def respond(
     public_id: str,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> Report:
-    return await apply_action(public_id, "respond", principal, db)
+    return await apply_action(public_id, "respond", principal, db, background)
 
 
 @router.post(
@@ -482,10 +571,11 @@ async def respond(
 )
 async def arrive(
     public_id: str,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> Report:
-    return await apply_action(public_id, "arrive", principal, db)
+    return await apply_action(public_id, "arrive", principal, db, background)
 
 
 class Resolution(BaseModel):
@@ -495,12 +585,13 @@ class Resolution(BaseModel):
 @router.post("/reports/{public_id}/resolve", response_model=ReportOut, summary="Resolve the report")
 async def resolve(
     public_id: str,
+    background: BackgroundTasks,
     data: Resolution | None = None,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> Report:
     """The note is the outcome on record (what happened, FIR number); it prints with the case."""
-    report = await apply_action(public_id, "resolve", principal, db)
+    report = await apply_action(public_id, "resolve", principal, db, background)
     if data and data.note.strip():
         db.add(
             history(
@@ -562,6 +653,7 @@ async def add_note(
 async def message_caller(
     public_id: str,
     data: CaseText,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
@@ -587,6 +679,15 @@ async def message_caller(
         await realtime_hub.user_event(
             target.user_id,
             {"type": "report.message", "report_id": target.public_id, "text": text},
+        )
+        background.add_task(
+            fcm.notify_caller,
+            target,
+            f"Message from {principal.officer.name}",  # type: ignore[union-attr]
+            text,
+            "responder_message",
+            "report_chat",
+            channel_id=fcm.RESPONDER_MESSAGES,
         )
     return {"status": "sent"}
 

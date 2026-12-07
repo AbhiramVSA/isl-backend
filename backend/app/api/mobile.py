@@ -16,6 +16,7 @@ import logging
 import re
 import time
 import uuid
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -43,7 +44,7 @@ from app.api.streams import record_video, start_video, stop_video
 from app.core.config import settings
 from app.core.security import create_token, hash_password, verify_password
 from app.db import get_db
-from app.dependencies import Principal, require_user
+from app.dependencies import Principal, require_user, token_to_remove
 from app.models import (
     Account,
     AccountStatus,
@@ -56,7 +57,15 @@ from app.models import (
     StreamSession,
     User,
 )
-from app.schemas import LocationCreate, LocationOut, SafetyProfile, StreamState
+from app.schemas import (
+    DeviceRegistered,
+    DeviceTokenIn,
+    LocationCreate,
+    LocationOut,
+    NotificationStatus,
+    SafetyProfile,
+    StreamState,
+)
 from app.schemas_mobile import (
     HealthResponse,
     LoginRequest,
@@ -71,7 +80,8 @@ from app.schemas_mobile import (
     StationListResponse,
     StationResponse,
 )
-from app.services.audio_analysis import analyze_audio
+from app.services import audio_analysis, fcm, pipelines
+from app.services.audio_analysis import analyze_audio, screen_held_audio
 from app.services.face_auth import ENROLL_PHOTOS, FaceError, FaceUnavailable, face_matcher
 from app.services.geocoding import geocode_report
 from app.services.mobile_reports import (
@@ -158,7 +168,7 @@ async def predict(file: UploadFile = File(...)) -> PredictionResponse:
                 temporary.write(chunk)
         if total == 0:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="That recording came out empty. Please record again.",
             )
 
@@ -216,7 +226,7 @@ async def _account_for(db: AsyncSession, identifier: str) -> Account | None:
 def _require_identifier(identifier: str) -> str:
     if not identifier.strip():
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Enter a phone number, email, or ID to continue.",
         )
     return normalize_identifier(identifier)
@@ -350,7 +360,7 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> Lo
     _require_identifier(payload.identifier)
     if not payload.passcode:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Enter your passcode to continue.",
         )
 
@@ -415,6 +425,47 @@ async def save_profile(
     db.add(principal.user)
     await db.commit()
     return payload
+
+
+# --- push notifications -----------------------------------------------------
+
+
+@router.post(
+    "/api/v1/devices/fcm-token",
+    response_model=DeviceRegistered,
+    summary="Register this phone for push notifications",
+)
+async def register_device(
+    payload: DeviceTokenIn,
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> DeviceRegistered:
+    await fcm.register_token(db, principal.account.id, **payload.model_dump())
+    return DeviceRegistered(fcm_configured=fcm.is_configured())
+
+
+@router.delete("/api/v1/devices/fcm-token", summary="Stop push notifications to this phone")
+async def remove_device(
+    token: str = Depends(token_to_remove),
+    principal: Principal = Depends(require_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, bool]:
+    await fcm.remove_token(db, principal.account.id, token)
+    return {"removed": True}
+
+
+@router.get(
+    "/api/v1/devices/notifications/status",
+    response_model=NotificationStatus,
+    summary="Whether pushes can reach this caller",
+)
+async def notification_status(
+    principal: Principal = Depends(require_user), db: AsyncSession = Depends(get_db)
+) -> NotificationStatus:
+    return NotificationStatus(
+        fcm_configured=fcm.is_configured(),
+        active_tokens=await fcm.active_token_count(db, principal.account.id),
+    )
 
 
 # --- face sign-in -----------------------------------------------------------
@@ -639,6 +690,8 @@ async def upload_photo(
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
 # A case filed now picks up held clips recorded this long before it.
 AUDIO_LOOKBACK = timedelta(minutes=10)
+# Clips the service called critical stay as long as their alert, so officers can act on them.
+CRITICAL_LOOKBACK = audio_analysis.AMBIENT_EXPIRY
 OPEN_STATUSES = {
     status_
     for status_ in ReportStatus
@@ -646,35 +699,96 @@ OPEN_STATUSES = {
 }
 
 
-def _attach_audio(db: AsyncSession, report: Report, actor_id: int, key: str, at: datetime) -> None:
-    db.add(
-        ReportHistory(
-            report_id=report.id,
-            actor_type="USER",
-            actor_id=actor_id,
-            event="AUDIO_ADDED",
-            new_status=report.status.value,
-            event_metadata={"key": key, "type": "audio/mp4", "recorded_at": at.isoformat()},
-        )
+def _attach_audio(
+    db: AsyncSession, report: Report, actor_id: int, key: str, at: datetime
+) -> ReportHistory:
+    clip = ReportHistory(
+        report_id=report.id,
+        actor_type="USER",
+        actor_id=actor_id,
+        event="AUDIO_ADDED",
+        new_status=report.status.value,
+        event_metadata={"key": key, "type": "audio/mp4", "recorded_at": at.isoformat()},
     )
+    db.add(clip)
+    return clip
 
 
-async def _claim_held_audio(
-    db: AsyncSession, report: Report, user_id: int, actor_id: int
-) -> list[str]:
-    """Moves this caller's recent held clips onto the case they just filed; returns their keys."""
-    held = settings.upload_dir / "audio" / "held" / str(user_id)
-    if not held.is_dir():
-        return []
-    claimed = []
-    cutoff = datetime.now(UTC) - AUDIO_LOOKBACK
-    for path in sorted(held.glob("*.m4a")):
-        at = datetime.fromtimestamp(path.stat().st_mtime, UTC)
-        if at < cutoff:
+def _held_for(path: Path) -> timedelta:
+    """How long a held clip, or its sidecar, is kept."""
+    is_clip = path.suffix == ".m4a"
+    scores = audio_analysis.read_sidecar(audio_analysis.sidecar(path) if is_clip else path) or {}
+    critical = scores.get("distress_level") == "critical" and not scores.get("dismissed")
+    return CRITICAL_LOOKBACK if critical else AUDIO_LOOKBACK
+
+
+def _drop_expired_held() -> None:
+    """Deletes every caller's held clips, and their scores, once no report can claim them."""
+    now = datetime.now(UTC).timestamp()
+    for path in list((settings.upload_dir / "audio" / "held").glob("*/*")):
+        try:
+            age = timedelta(seconds=now - path.stat().st_mtime)
+            if age > AUDIO_LOOKBACK and age > _held_for(path):
+                path.unlink()
+                audio_analysis.sidecar(path).unlink(missing_ok=True)
+        except FileNotFoundError:  # a sidecar that went with its clip
             continue
+        except OSError as exc:
+            log.warning("held audio %s could not be removed: %s", path.name, exc)
+
+
+def _take_sidecar(clip: Path) -> dict | None:
+    """A held clip's scores, if it was screened in time. Never in the way of filing a report."""
+    path = audio_analysis.sidecar(clip)
+    result = audio_analysis.read_sidecar(path)
+    if result is None:
+        return None
+    try:
+        path.unlink()
+    except OSError:
+        return None
+    result.pop("dismissed", None)
+    return result
+
+
+@dataclass
+class ClaimedAudio:
+    keys: set[str] = field(default_factory=set)
+    unscored: list[str] = field(default_factory=list)
+    # For the worst distressed clip: what consoles and officers' phones are told.
+    event: dict | None = None
+    push_body: str = ""
+
+
+async def claim_held_audio(
+    db: AsyncSession, report: Report, user_id: int, actor_id: int, only: set[str] | None = None
+) -> ClaimedAudio:
+    """Moves this caller's recent held clips onto a new case, with the scores of those already
+    screened. `only` limits it to those clips. `actor_id` is the caller's account."""
+    _drop_expired_held()
+    claimed = ClaimedAudio()
+    scored: list[tuple[ReportHistory, dict]] = []
+    for path in sorted((settings.upload_dir / "audio" / "held" / str(user_id)).glob("*.m4a")):
+        if only is not None and path.name not in only:
+            continue
+        at = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+        result = _take_sidecar(path)
         path.rename(settings.upload_dir / "audio" / path.name)
-        _attach_audio(db, report, actor_id, path.name, at)
-        claimed.append(path.name)
+        clip = _attach_audio(db, report, actor_id, path.name, at)
+        claimed.keys.add(path.name)
+        if result is None:
+            claimed.unscored.append(path.name)
+            continue
+        if timing := result.pop("run", None):
+            db.add(pipelines.finished_run(report, audio_analysis.PIPELINE, path.name, timing))
+        scored.append((clip, result))
+    # Worst first: that clip raises the priority, and ten minutes of clips make one alert.
+    scored.sort(key=lambda item: item[1].get("distress_score") or 0, reverse=True)
+    for clip, result in scored:
+        event = audio_analysis.record_scores(db, report, clip, result, claimed.event is not None)
+        if event and claimed.event is None:
+            claimed.event = event
+            claimed.push_body = audio_analysis.push_body(report, result)
     return claimed
 
 
@@ -707,7 +821,11 @@ async def upload_audio(
         folder = folder / "held" / str(user_id)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / key).write_bytes(data)
+    _drop_expired_held()
     if report is None:
+        # The session outlives background tasks; waiting to be screened must not pin a connection.
+        await db.commit()
+        background.add_task(screen_held_audio, user_id, key)
         return {"status": "held"}
     _attach_audio(db, report, principal.account.id, key, datetime.now(UTC))
     await db.commit()
@@ -849,20 +967,38 @@ async def submit_report(
         ]
     )
     await link_stream(db, report, payload.stream_id, payload.stream_token)
-    claimed_audio = await _claim_held_audio(db, report, user_id, principal.account.id)
+    claimed = await claim_held_audio(db, report, user_id, principal.account.id)
     await db.commit()
     await db.refresh(report)
     await db.refresh(report, ["office", "assigned_officer"])
+    audio_analysis.forget_ambient(claimed.keys)
 
     # The console is listening; this is what puts the report on a screen someone
     # is actually watching.
     await realtime_hub.office_event(
         report.office_id, {"type": "report.created", "report_id": report.public_id}
     )
+    if claimed.event:
+        await realtime_hub.office_event(report.office_id, claimed.event)
+    # First in line: audio scoring below can take minutes, and these run in order.
+    background.add_task(
+        fcm.notify_office_officers,
+        report.office_id,
+        f"New {report.severity} report",
+        f"{report.reference_code}: {report.title}",
+        {"type": "new_report", "report_id": report.public_id},
+        duty=("on_duty", "break"),
+        channel_id=fcm.EMERGENCY_ALERTS,
+    )
+    if claimed.event:
+        background.add_task(
+            audio_analysis.push_distress, report.public_id, report.office_id, claimed.push_body
+        )
     if payload.latitude is not None and payload.longitude is not None:
         background.add_task(geocode_report, report.public_id, latitude, longitude)
-    for key in claimed_audio:
+    for key in claimed.unscored:
         background.add_task(analyze_audio, report.public_id, key)
+    await db.commit()  # the refresh opened a transaction; do not hold it through the tasks above
     return to_app_report(report)
 
 
@@ -935,6 +1071,7 @@ class CallerReply(BaseModel):
 async def reply_to_responders(
     report_id: str,
     payload: CallerReply,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
@@ -954,6 +1091,15 @@ async def reply_to_responders(
     await realtime_hub.office_event(
         report.office_id,
         {"type": "report.reply", "report_id": report.public_id, "text": payload.text.strip()},
+    )
+    officer = report.assigned_officer
+    background.add_task(
+        fcm.notify_account if officer else fcm.notify_office_officers,
+        officer.account_id if officer else report.office_id,
+        f"Caller replied on {report.reference_code or 'a report'}",
+        payload.text.strip(),
+        {"type": "caller_reply", "report_id": report.public_id},
+        channel_id=fcm.RESPONDER_MESSAGES,
     )
     return {"status": "sent"}
 

@@ -2,7 +2,7 @@
 # NetBird address only. hawk terminates TLS for the public hostnames and
 # forwards LiveKit media (infra repo: services/edge).
 #
-#   cd /opt/isl/src/deploy/home && docker compose up -d --build
+#   cd /opt/isl/src/deploy/home && ./deploy.sh
 name: isl
 
 services:
@@ -10,6 +10,11 @@ services:
     image: redis:8.2
     command: redis-server --appendonly yes
     volumes: [redis-data:/data]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
   livekit:
@@ -54,8 +59,18 @@ services:
       ISL_DEVICE: auto
       ISL_HWGAT_FP16: "false"
       ISL_MODELS_DIR: /app/models
+      # Loads the caller-audio models in the background at startup, not on the first clip
+      ISL_AUDIO_PRELOAD: "true"
     volumes:
       - ${DATA_DIR}/models:/app/models
+      # The audio models come from Hugging Face; keep them across rebuilds
+      - ${DATA_DIR}/hf-cache:/root/.cache/huggingface
+    healthcheck:
+      test: [CMD, curl, -fsS, -o, /dev/null, http://127.0.0.1:8000/api/health]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10m # the first start downloads the sign models
     shm_size: 2g
     deploy:
       resources:
@@ -83,10 +98,24 @@ services:
       LIVEKIT_API_URL: http://livekit:7880
       ISL_RECOGNITION_URL: http://isl:8000
       ISL_WS_URL: ws://isl:8000/ws/stream
+      AUDIO_ANALYSIS_ENABLED: "true"
+      AUDIO_SCREAM_THRESHOLD: ${AUDIO_SCREAM_THRESHOLD:-0.2}
+      AUDIO_FEAR_THRESHOLD: ${AUDIO_FEAR_THRESHOLD:-0.5}
+      AUDIO_DISTRESS_THRESHOLD: ${AUDIO_DISTRESS_THRESHOLD:-0.55}
+      FCM_ENABLED: ${FCM_ENABLED:-true}
+      FCM_PROJECT_ID: ${FCM_PROJECT_ID:-}
+      # ${DATA_DIR}/api/firebase-service-account.json on the host; no file = push off
+      FCM_SERVICE_ACCOUNT_FILE: /data/firebase-service-account.json
     volumes:
       - ${DATA_DIR}/api:/data
     ports:
       - ${TS_IP}:8000:8000
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     depends_on: [redis, livekit, isl]
     restart: unless-stopped
 
@@ -103,6 +132,12 @@ services:
       HOST_HEADER: x-forwarded-host
     ports:
       - ${TS_IP}:3000:3000
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/', {redirect: 'manual'}).then((r) => process.exit(r.status < 500 ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
 volumes:

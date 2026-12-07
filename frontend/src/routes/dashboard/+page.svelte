@@ -3,12 +3,13 @@
   import { api, FriendlyError } from '$lib/api/client';
   import { auth } from '$lib/auth.svelte';
   import { connection, sosAlerts } from '$lib/realtime.svelte';
+  import { refreshOnVoiceEvents } from '$lib/liveRefresh.svelte';
   import { toast } from '$lib/toast.svelte';
   import SignTranscriber from '$lib/components/SignTranscriber.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import Modal from '$lib/components/Modal.svelte';
   import { parseApiTime, relativeTime } from '$lib/time';
-  import { categoryLabel, priorityLabel, statusLabel, type LiveStream, type Report, type ReportsPage } from '$lib/types';
+  import { categoryLabel, priorityLabel, statusLabel, type JobPage, type LiveStream, type Report, type ReportsPage, type VoiceAlert } from '$lib/types';
 
   let reports = $state<Report[]>([]); let loading = $state(true); let error = $state(''); let taking = $state('');
   let scope = $state<'office' | 'all'>('office'); let allowAll = $state(true); let showAll = $state(false);
@@ -136,11 +137,21 @@
     } catch (e) { toast.error(e instanceof FriendlyError ? e.message : 'This report could not be taken.'); await load(); }
     finally { taking = ''; }
   }
+  // Distress heard in caller audio in the last day, on reports still open, and processing that is failing.
+  let voice = $state<VoiceAlert[]>([]); let failedJobs = $state(0);
+  const heard = $derived(voice.filter((clip) => clip.report_status !== 'RESOLVED' && clip.report_status !== 'CANCELLED' && now - parseApiTime(clip.recorded_at).getTime() < 86_400_000));
+  const heardOn = $derived(new Set(heard.map((clip) => clip.report_id)));
+  function loadVoice() {
+    api<VoiceAlert[]>('/officer/voice/alerts?distress_only=true&limit=100').then((clips) => { voice = clips; }).catch(() => { /* strip keeps its last state */ });
+    api<JobPage>('/officer/pipelines/jobs?status=failed&limit=1').then((page) => { failedJobs = page.total; }).catch(() => {});
+  }
+  refreshOnVoiceEvents(loadVoice);
+
   type Summary = { active: number; resolved_today: number; avg_pickup_minutes: number | null };
   let summary = $state<Summary | null>(null);
   async function loadSummary() { if (!canRespond) return; try { summary = await api<Summary>('/officer/me/summary'); } catch { /* panel hides */ } }
   onMount(() => {
-    load(); loadStreams(); loadSummary();
+    load(); loadStreams(); loadSummary(); loadVoice();
     const tick = setInterval(() => { now = Date.now(); }, 30000);
     return () => clearInterval(tick);
   });
@@ -191,6 +202,18 @@
     <span><strong>{overdue.length} {overdue.length === 1 ? 'report has' : 'reports have'} waited too long for an officer.</strong> Oldest: {overdue.at(-1) ? waited(overdue.at(-1)!).label : ''}.</span>
     <button class="button small" onclick={() => { filter = 'unclaimed'; showAll = false; document.getElementById('attention-title')?.scrollIntoView({ behavior: 'smooth' }); }}>Show them</button>
   </div>
+{/if}
+
+{#if heard.length || failedJobs}
+  <section class="voice-strip" class:distress={heard.length > 0} aria-label="Voice and processing alerts">
+    <Icon name={heard.length ? 'mic' : 'alert'} size={18} />
+    <p>
+      {#if heard.length}<strong>Distress heard on {heardOn.size} open {heardOn.size === 1 ? 'report' : 'reports'} in the last 24 hours.</strong> Latest: <a href={`/reports/${heard[0].report_id}`}>{heard[0].reference_code ?? heard[0].report_title ?? 'open report'}</a>, {relativeTime(heard[0].recorded_at)}.{/if}
+      {#if failedJobs}{failedJobs} processing {failedJobs === 1 ? 'job has' : 'jobs have'} failed.{/if}
+    </p>
+    {#if heard.length}<a class="button small" href="/voice">Voice detection</a>{/if}
+    {#if failedJobs}<a class="button small secondary" href="/processing?status=failed">See failures</a>{/if}
+  </section>
 {/if}
 
 {#if liveNow.length || drafts.length}
@@ -244,6 +267,7 @@
                 <span class="pill {report.priority.toLowerCase()}">{priorityLabel[report.priority]}</span>
                 <strong>{report.title || categoryLabel(report.category)}</strong>
                 {#if report.source === 'quick_sos'}<span class="pill plain">No details · call by voice</span>{/if}
+                {#if heardOn.has(report.public_id)}<span class="pill plain heard"><Icon name="mic" size={12} />Distress heard</span>{/if}
                 {#if report.awaiting_reply}<span class="pill reply">Caller waiting for reply</span>{/if}
                 {#if report.caller_safe}<span class="pill ok">Caller says safe</span>{/if}
               </span>
@@ -332,6 +356,10 @@
   kbd{font:inherit;font-size:.8rem;font-weight:750;border:1px solid var(--line-strong);border-bottom-width:2px;border-radius:5px;padding:.05rem .4rem;background:var(--surface-2)}
   .overdue{display:flex;align-items:center;gap:.7rem;background:var(--red-soft);color:#7d211b;border:1px solid #efc2be;border-radius:var(--radius);padding:.7rem 1rem;margin-bottom:1.25rem}
   .overdue span{flex:1}
+  .voice-strip{display:flex;align-items:center;flex-wrap:wrap;gap:.6rem .7rem;background:var(--amber-soft);color:#5c3a00;border:1px solid #ecd09f;border-radius:var(--radius);padding:.6rem 1rem;margin-bottom:1.25rem}
+  .voice-strip.distress{background:var(--red-soft);color:#7d211b;border-color:#efc2be}
+  .voice-strip p{flex:1 1 260px;margin:0;line-height:1.45}
+  .pill.heard{background:var(--red-soft);color:#a3302a}
   .stats{grid-template-columns:repeat(5,minmax(0,1fr));gap:1rem;margin-bottom:1.75rem}
   .stat{padding:1.1rem 1.25rem;gap:.35rem}
   .stat strong{font-size:2.1rem;line-height:1;font-variant-numeric:tabular-nums}

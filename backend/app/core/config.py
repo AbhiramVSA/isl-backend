@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     # scores are independent probabilities: real screams scored 0.25-0.58, speech 0.001.
     audio_scream_threshold: float = 0.2
     audio_fear_threshold: float = 0.5
+    # The service's own combined score (sounds, voice, spoken keywords).
+    audio_distress_threshold: float = 0.55
     # /predict answers "Unknown" below this, so a guess is never shown as a translation.
     predict_min_confidence: float = 0.35
 
@@ -83,6 +85,13 @@ class Settings(BaseSettings):
     nim_base_url: str = "https://integrate.api.nvidia.com/v1"
     nim_default_model: str = "meta/muse-glimmer-30b"
     nim_timeout_seconds: float = 120.0
+    # Push notifications (FCM HTTP v1). Without a service account every push is a no-op.
+    # The JSON may be raw or base64 and wins over the file; the project id is read from
+    # the credentials when blank.
+    fcm_enabled: bool = True
+    fcm_project_id: str = ""
+    fcm_service_account_file: str = ""
+    fcm_service_account_json: str = ""
     google_maps_server_key: str = ""
     google_maps_timeout_seconds: float = 1.5
     google_maps_retries: int = 1

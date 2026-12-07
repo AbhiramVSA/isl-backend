@@ -7,11 +7,15 @@
   import { connection } from '$lib/realtime.svelte';
   import { toast } from '$lib/toast.svelte';
   import { localDate, localDateTime, localTime, parseApiTime, relativeTime } from '$lib/time';
-  import { categoryLabel, pipelineStatusClass, pipelineStatusLabel, priorityLabel, rerunPath, statusLabel, type History, type PipelineJob, type LiveStream, type Location, type Related, type Report, type ReportStatus } from '$lib/types';
+  import { categoryLabel, needLabel, pipelineStatusClass, pipelineStatusLabel, priorityLabel, rerunPath, statusLabel, type AudioAnalysis, type History, type PipelineConfig, type PipelineJob, type LiveStream, type Location, type Related, type Report, type ReportStatus } from '$lib/types';
   import GoogleRouteMap from '$lib/components/GoogleRouteMap.svelte';
   import LiveVideo from '$lib/components/LiveVideo.svelte';
   import LiveSignPlayer from '$lib/components/LiveSignPlayer.svelte';
   import SignVideoPlayer from '$lib/components/SignVideoPlayer.svelte';
+  import CaseworkPanel from '$lib/components/CaseworkPanel.svelte';
+  import ClipPlayer from '$lib/components/ClipPlayer.svelte';
+  import VoiceReadout from '$lib/components/VoiceReadout.svelte';
+  import { defaultThresholds, isFlagged, type Thresholds } from '$lib/voice';
   import CaseActions from '$lib/components/CaseActions.svelte';
   import MotionView from '$lib/components/MotionView.svelte';
   import type { MotionEvent, MotionSample, MotionTrack } from '$lib/motion';
@@ -23,7 +27,6 @@
   type SavedVideo = { id: string; label: string; mime_type: string; size: number | null; created_at: string };
   type SafetyProfile = { needs: string[]; preferred_contact: 'text' | 'video' | 'voice'; blood_group: string | null; medical_notes: string | null; emergency_contact_name: string | null; emergency_contact_phone: string | null };
   type Reporter = { name: string; email: string; phone: string | null; joined_at: string; last_login_at: string | null; total_reports: number; active_reports: number; resolved_reports: number; reports: Report[]; profile: SafetyProfile | null };
-  const needLabel: Record<string, string> = { deaf: 'Deaf', hard_of_hearing: 'Hard of hearing', blind: 'Blind', low_vision: 'Low vision', non_speaking: 'Cannot speak', wheelchair: 'Wheelchair user' };
   const contactLabel = { text: 'Text message in the app', video: 'Video (sign language)', voice: 'Voice call' } as const;
 
   const id = $derived(page.params.id ?? '');
@@ -33,6 +36,7 @@
   // A voice call only helps a caller who can hear and speak.
   const canCall = $derived(Boolean(reporter?.phone) && !(profile?.needs ?? []).some((n) => n === 'deaf' || n === 'non_speaking'));
   let location = $state<Location | null>(null);
+  let track = $state<Location[]>([]);
   let history = $state<History[]>([]);
   let related = $state<Related | null>(null);
   let stream = $state<StreamInfo | null>(null);
@@ -100,63 +104,18 @@
     PHOTO_REQUESTED: 'Photo requested from the caller', PHOTO_ADDED: 'Caller sent a photo', AUDIO_ADDED: 'Audio from the caller\'s phone', AUDIO_DISTRESS: 'Distress heard in caller audio', RESOLUTION_NOTE: 'Outcome recorded'
   };
 
-  // Case notes (team only) and messages (reach the caller's app). Both live in the timeline.
-  const casework = $derived(history.filter((item) => ['NOTE', 'MESSAGE_TO_CALLER', 'MESSAGE_FROM_CALLER'].includes(item.event)).reverse());
-  let composeMode = $state<'note' | 'message'>('note');
-  let composeText = $state('');
-  // Plain, short lines a Deaf or frightened caller can read at a glance.
-  // Telugu and Hindi drafted for this console; have a native speaker confirm before live use.
-  type Lang = 'en' | 'te' | 'hi';
-  const langLabel: Record<Lang, string> = { en: 'English', te: 'తెలుగు', hi: 'हिन्दी' };
-  let replyLang = $state<Lang>('en');
-  const repliesByLang: Record<Lang, string[]> = {
-    en: [
-      'We have your report. Help is coming.',
-      'An officer is on the way. Stay where you are if it is safe.',
-      'Are you safe right now? Reply yes or no.',
-      'Can you move to a safe place nearby?',
-      'Please turn on your location so we can find you.',
-      'We have arrived. Look for an officer near you.'
-    ],
-    te: [
-      'మీ ఫిర్యాదు మాకు అందింది. సహాయం వస్తోంది.',
-      'ఒక అధికారి వస్తున్నారు. సురక్షితంగా ఉంటే మీరు ఉన్న చోటే ఉండండి.',
-      'మీరు ఇప్పుడు సురక్షితంగా ఉన్నారా? అవును లేదా కాదు అని జవాబు ఇవ్వండి.',
-      'దగ్గరలో ఉన్న సురక్షితమైన చోటుకి వెళ్ళగలరా?',
-      'మిమ్మల్ని కనుగొనడానికి దయచేసి మీ లొకేషన్ ఆన్ చేయండి.',
-      'మేము చేరుకున్నాము. మీ దగ్గర ఉన్న అధికారి కోసం చూడండి.'
-    ],
-    hi: [
-      'आपकी रिपोर्ट हमें मिल गई है। मदद आ रही है।',
-      'एक अधिकारी रास्ते में हैं। अगर सुरक्षित हो तो वहीं रहिए जहाँ आप हैं।',
-      'क्या आप अभी सुरक्षित हैं? हाँ या नहीं में जवाब दीजिए।',
-      'क्या आप पास में किसी सुरक्षित जगह जा सकते हैं?',
-      'कृपया अपनी लोकेशन चालू करें ताकि हम आपको ढूँढ सकें।',
-      'हम पहुँच गए हैं। अपने पास किसी अधिकारी को देखिए।'
-    ]
-  };
-  const eta: Record<Lang, (m: number) => string> = {
-    en: (m) => `We will reach you in about ${m} minutes.`,
-    te: (m) => `సుమారు ${m} నిమిషాల్లో మేము మీ దగ్గరకు చేరుకుంటాము.`,
-    hi: (m) => `हम लगभग ${m} मिनट में आप तक पहुँचेंगे।`
-  };
-  const quickReplies = $derived(repliesByLang[replyLang]);
-  const etaMinutes = [5, 10, 20, 30];
   async function post(mode: 'note' | 'message', text: string): Promise<boolean> {
     busy = 'compose';
     try {
       await api(`/officer/reports/${id}/${mode === 'note' ? 'notes' : 'messages'}`, { method: 'POST', body: JSON.stringify({ text }) });
       toast.success(mode === 'note' ? 'Note saved.' : 'Message sent. The caller sees it in the Equal app.');
-      history = await api<History[]>(`/officer/reports/${id}/history`);
+      // It is sent by now: failing to reload the history must not invite sending it twice.
+      await loadHistory();
       return true;
     } catch (e) { toast.error(e instanceof FriendlyError ? e.message : 'This could not be saved.'); return false; }
     finally { busy = ''; }
   }
-  async function sendCasework(event: SubmitEvent) {
-    event.preventDefault();
-    const text = composeText.trim();
-    if (text && (await post(composeMode, text))) composeText = '';
-  }
+  async function loadHistory() { try { history = await api<History[]>(`/officer/reports/${id}/history`); } catch { /* keeps the last copy */ } }
   // --- closing note --------------------------------------------------------
   let resolveOpen = $state(false); let outcome = $state('');
   async function resolveWithNote(event: SubmitEvent) {
@@ -204,21 +163,27 @@
       }
     } catch { /* photos are optional */ }
   }
-  // Background audio the app records while it is open; fetched with auth like photos.
-  let audioClips = $state<Photo[]>([]); let audioUrls = $state<Record<number, string>>({});
-  async function loadAudio() {
-    try {
-      audioClips = await api<Photo[]>(`/officer/reports/${id}/audio`);
-      for (const clip of audioClips) {
-        if (audioUrls[clip.id]) continue;
-        const response = await fetch(`${base}/officer/reports/${id}/audio/${clip.id}`, { headers: { Authorization: `Bearer ${auth.accessToken}` } });
-        if (response.ok) audioUrls = { ...audioUrls, [clip.id]: URL.createObjectURL(await response.blob()) };
-      }
-    } catch { /* audio is optional */ }
-  }
-  // Scores the recognition service added to each clip (scream/fear 0-1, transcript).
-  type AudioAnalysis = { scream: number; fear: number; transcript: string; distress: { scream: boolean; fear: boolean } };
-  const audioAnalysis = $derived(Object.fromEntries(history.filter((h) => h.event === 'AUDIO_ADDED' && h.event_metadata.analysis).map((h) => [h.id, h.event_metadata.analysis as AudioAnalysis])) as Record<number, AudioAnalysis>);
+  // Background audio the app records while it is open, with what the recognition service heard in it.
+  const audioClips = $derived.by(() => {
+    const raisedBy = history.find((h) => h.event === 'AUDIO_DISTRESS' && h.event_metadata.old !== h.event_metadata.new)?.event_metadata.key;
+    return history.filter((h) => h.event === 'AUDIO_ADDED').reverse().map((h) => {
+      const analysis = h.event_metadata.analysis as AudioAnalysis | undefined;
+      const key = h.event_metadata.key;
+      return { id: h.id, at: typeof h.event_metadata.recorded_at === 'string' ? h.event_metadata.recorded_at : h.created_at, analysis, flagged: isFlagged(analysis), raised: raisedBy !== undefined && raisedBy === key, job: jobs.find((job) => job.pipeline === 'audio' && job.target === key) };
+    });
+  });
+  // The alert levels saved on the voice page, marked on every clip's meters.
+  let thresholds = $state<Thresholds>(defaultThresholds);
+  async function loadThresholds() { try { thresholds = await api<PipelineConfig>('/officer/voice/config'); } catch { /* keeps the last known levels */ } }
+  const distressClips = $derived(audioClips.filter((clip) => clip.flagged));
+  // A clip arrives every half minute, so the ones with distress come first until the officer asks for all.
+  let audioChoice = $state<'distress' | 'all' | null>(null);
+  const audioView = $derived(audioChoice ?? (distressClips.length ? 'distress' : 'all'));
+  const AUDIO_PAGE = 4; let audioLimit = $state(AUDIO_PAGE);
+  const audioShown = $derived(audioView === 'distress' ? distressClips : audioClips);
+  function showAudio(value: 'distress' | 'all') { audioChoice = value; audioLimit = AUDIO_PAGE; }
+  // New clips and scores only touch these; a full load() would also switch the video view.
+  function refreshAudio() { loadHistory(); loadJobs(); api<Report>(`/officer/reports/${id}`).then((value) => { report = value; }).catch(() => {}); }
   const photoAsked = $derived.by(() => {
     const events = history.filter((h) => h.event === 'PHOTO_REQUESTED' || h.event === 'PHOTO_ADDED');
     return events.at(-1)?.event === 'PHOTO_REQUESTED';
@@ -234,7 +199,9 @@
   }
   const confirmSafeText = 'You told us you are safe. Reply yes if you are, or no if you still need help.';
   // Same place, within the hour, still open: likely more callers for one incident.
-  const duplicates = $derived((related?.nearby ?? []).filter((r) => r.distance_km < 1 && !['RESOLVED', 'CANCELLED'].includes(r.status) && report && Math.abs(Date.parse(r.created_at) - Date.parse(report.created_at)) < 3_600_000));
+  // A case opened from an ambient alert has no current position, so being "near" it means nothing.
+  const placed = (r: Report | null) => r?.source !== 'ambient_audio';
+  const duplicates = $derived((related?.nearby ?? []).filter((r) => placed(report) && placed(r) && r.distance_km < 1 && !['RESOLVED', 'CANCELLED'].includes(r.status) && report && Math.abs(Date.parse(r.created_at) - Date.parse(report.created_at)) < 3_600_000));
   const safeAt = $derived([...history].reverse().find((item) => item.event === 'CALLER_SAFE')?.created_at ?? null);
   const canRelease = $derived(isMine && (report?.status === 'ACKNOWLEDGED' || report?.status === 'ASSIGNED' || report?.status === 'RESPONDING'));
   const timeline = $derived(history.filter((item) => item.event !== 'LOCATION_UPDATED' && item.event !== 'PIPELINE_RUN'));
@@ -254,13 +221,13 @@
 
   async function load() {
     loadPhotos();
-    loadAudio();
     loadJobs();
     try {
-      [report, reporter, location, history, related, stream, videos, liveStream] = await Promise.all([
+      [report, reporter, location, track, history, related, stream, videos, liveStream] = await Promise.all([
         api<Report>(`/officer/reports/${id}`),
         api<Reporter>(`/officer/reports/${id}/reporter`).catch(() => null),
         api<Location | null>(`/officer/reports/${id}/location`),
+        api<Location[]>(`/officer/reports/${id}/locations`).catch(() => []),
         api<History[]>(`/officer/reports/${id}/history`),
         api<Related>(`/officer/reports/${id}/related`).catch(() => null),
         api<StreamInfo>(`/reports/${id}/stream`).catch(() => null),
@@ -334,6 +301,7 @@
 
   onMount(() => {
     load();
+    loadThresholds();
     const timer = setInterval(() => {
       now = Date.now();
       api<StreamInfo>(`/reports/${id}/stream`).then((value) => { const started = value.active && !stream?.active; stream = value; if (started && view !== 'live') view = 'livekit'; }).catch(() => {});
@@ -344,13 +312,24 @@
   $effect(() => {
     const event = connection.lastEvent;
     if (!event) return;
-    // Pushed on every caller GPS ping: apply it in place instead of polling.
-    if (event.type === 'location.updated' && event.report_id === id && event.location) { untrack(() => { location = event.location as Location; }); return; }
+    // Pushed on every caller GPS ping: apply it in place and extend the live track polyline.
+    if (event.type === 'location.updated' && event.report_id === id && event.location) {
+      untrack(() => {
+        const pt = event.location as Location;
+        location = pt;
+        track = [...track.slice(-499), pt];
+      });
+      return;
+    }
+    // Without a report it means the voice settings were changed.
+    if (event.type === 'pipeline.updated' && !event.report_id) { untrack(() => loadThresholds()); return; }
     if (event.type === 'pipeline.updated' && event.report_id === id) { untrack(() => loadJobs()); return; }
-    const mine = event.report_id === id && ['transcription.ready', 'report.updated', 'report.reply', 'report.safe', 'report.photo', 'report.audio', 'live.linked'].includes(String(event.type));
+    // report.audio_distress always follows a report.audio sent after the scores were saved.
+    if (event.type === 'report.audio' && event.report_id === id) { untrack(refreshAudio); return; }
+    const mine = event.report_id === id && ['transcription.ready', 'report.updated', 'report.reply', 'report.safe', 'report.photo', 'live.linked'].includes(String(event.type));
     if (mine) untrack(() => load());
   });
-  onDestroy(() => [...Object.values(videoUrls), ...Object.values(photoUrls), ...Object.values(audioUrls)].forEach((url) => URL.revokeObjectURL(url)));
+  onDestroy(() => [...Object.values(videoUrls), ...Object.values(photoUrls)].forEach((url) => URL.revokeObjectURL(url)));
 </script>
 
 <svelte:head><title>{heading || 'Report'} · Equal</title></svelte:head>
@@ -487,8 +466,27 @@
       {/if}
       {#if audioClips.length}
         <section class="panel" aria-labelledby="audio-title">
-          <h2 id="audio-title">Audio from the caller's phone</h2>
-          <ul class="audio-list">{#each audioClips as clip (clip.id)}<li>{#if audioUrls[clip.id]}<audio controls preload="metadata" src={audioUrls[clip.id]}></audio>{:else}<div class="skeleton audio-skel"></div>{/if}<small>{relativeTime(clip.created_at)}</small>{#if audioAnalysis[clip.id]}{@const a = audioAnalysis[clip.id]}<div class="audio-cues">{#if a.distress.scream}<span class="chip alert">Scream or crying heard ({Math.round(a.scream * 100)}%)</span>{/if}{#if a.distress.fear}<span class="chip alert">Voice sounds fearful ({Math.round(a.fear * 100)}%)</span>{/if}{#if a.transcript}<q>{a.transcript}</q>{:else if !a.distress.scream && !a.distress.fear}<span class="muted">No speech or distress detected</span>{/if}</div>{/if}</li>{/each}</ul>
+          <div class="audio-head">
+            <h2 id="audio-title">Audio evidence and voice analysis</h2>
+            <div class="tabs" role="group" aria-label="Clips to show">
+              <button aria-pressed={audioView === 'distress'} class:active={audioView === 'distress'} onclick={() => showAudio('distress')}>Distress ({distressClips.length})</button>
+              <button aria-pressed={audioView === 'all'} class:active={audioView === 'all'} onclick={() => showAudio('all')}>All clips ({audioClips.length})</button>
+            </div>
+          </div>
+          <ul class="audio-list">
+            {#each audioShown.slice(0, audioLimit) as clip (clip.id)}
+              <li class:flagged={clip.flagged}>
+                <p class="audio-when"><strong>Recorded {localDateTime(clip.at)}</strong>{#if now - parseApiTime(clip.at).getTime() < 86_400_000}<span class="audio-ago">{relativeTime(clip.at)}</span>{/if}{#if clip.raised}<span class="pill warn plain">Priority raised by this clip</span>{/if}</p>
+                {#if clip.analysis}<VoiceReadout analysis={clip.analysis} path={`/officer/reports/${id}/audio/${clip.id}`} {thresholds} />
+                {:else}
+                  <ClipPlayer path={`/officer/reports/${id}/audio/${clip.id}`} />
+                  <p class="muted audio-state">{clip.job?.status === 'running' ? 'Scoring this clip now…' : clip.job?.status === 'failed' ? 'Scoring failed. See Processing below to run it again.' : 'Not scored yet.'}</p>
+                {/if}
+              </li>
+            {:else}<li class="muted">No distress heard in these clips.</li>{/each}
+          </ul>
+          {#if audioShown.length > audioLimit}<button class="button secondary small print-hide" onclick={() => (audioLimit += 10)}>Show older clips ({audioShown.length - audioLimit})</button>{/if}
+          <p class="caveat"><Icon name="info" size={14} />Scores are machine estimates. Listen to the clip before relying on them. Each play is logged.</p>
         </section>
       {/if}
 
@@ -510,46 +508,7 @@
         </section>
       {/if}
 
-      <section class="panel casework" aria-labelledby="casework-title">
-        <h2 id="casework-title">Notes and messages</h2>
-        {#if canRespond && !closed}
-          <form onsubmit={sendCasework}>
-            <div class="segmented" role="radiogroup" aria-label="Who sees this">
-              <label class:on={composeMode === 'note'}><input type="radio" bind:group={composeMode} value="note" />Note for the team</label>
-              <label class:on={composeMode === 'message'}><input type="radio" bind:group={composeMode} value="message" />Message the caller</label>
-            </div>
-            {#if composeMode === 'message'}
-              <div class="quick" role="group" aria-label="Reply language">
-                {#each Object.entries(langLabel) as [code, label] (code)}<button type="button" class="chip lang" aria-pressed={replyLang === code} onclick={() => (replyLang = code as Lang)}>{label}</button>{/each}
-              </div>
-              <div class="quick" role="group" aria-label="Quick replies">
-                {#each quickReplies as reply (reply)}<button type="button" class="chip" onclick={() => (composeText = reply)}>{reply}</button>{/each}
-              </div>
-              <div class="quick" role="group" aria-label="Arrival time">
-                <span class="quick-label">Arriving in</span>
-                {#each etaMinutes as m (m)}<button type="button" class="chip" onclick={() => (composeText = eta[replyLang](m))}>{m} min</button>{/each}
-              </div>
-            {/if}
-            <label class="sr-only" for="compose">{composeMode === 'note' ? 'Note' : 'Message to the caller'}</label>
-            <textarea id="compose" rows="3" maxlength="1000" bind:value={composeText}
-              placeholder={composeMode === 'note' ? 'Only officers see this.' : 'Plain words — the caller may be Deaf and reads this in the app.'}></textarea>
-            <div class="compose-foot">
-              <small class="muted">{composeMode === 'message' ? 'Sent to the caller’s phone straight away.' : 'Saved to the case timeline.'}</small>
-              <button class="button small" disabled={busy === 'compose' || !composeText.trim()}>{busy === 'compose' ? 'Sending…' : composeMode === 'note' ? 'Save note' : 'Send message'}</button>
-            </div>
-          </form>
-        {/if}
-        {#if casework.length}
-          <ul class="casework-list">
-            {#each casework as item (item.created_at + item.event)}
-              <li class:to-caller={item.event === 'MESSAGE_TO_CALLER'} class:from-caller={item.event === 'MESSAGE_FROM_CALLER'}>
-                <span class="who">{item.event === 'MESSAGE_TO_CALLER' ? 'To caller' : item.event === 'MESSAGE_FROM_CALLER' ? 'From caller' : 'Note'} · {String(item.event_metadata.officer ?? 'Officer')} · {relativeTime(item.created_at)}</span>
-                <p>{String(item.event_metadata.text ?? '')}</p>
-              </li>
-            {/each}
-          </ul>
-        {:else}<p class="muted">Nothing yet.</p>{/if}
-      </section>
+      <CaseworkPanel {history} callerName={report.reporter_name || reporter?.name || 'Caller'} canPost={canRespond} {closed} busy={busy === 'compose'} onsend={post} />
 
       {#if related && (related.nearby.length || related.same_user.length)}
         <section class="panel">
@@ -563,8 +522,8 @@
     <aside class="side">
       <section class="panel map-card">
         <header><h2>{stale ? 'Last known location' : 'Location'}</h2>{#if stale}<span class="pill warn">Not updated recently</span>{:else if location}<span class="pill ok">Live</span>{/if}</header>
-        <div class="map-wrap"><GoogleRouteMap {report} {location} /></div>
-        <p class="muted small">{report.formatted_address ?? report.location_label ?? `${report.initial_latitude.toFixed(5)}, ${report.initial_longitude.toFixed(5)}`}{report.plus_code ? ` · ${report.plus_code}` : ''}{location ? ` · updated ${relativeTime(location.recorded_at)}` : ''}</p>
+        <div class="map-wrap"><GoogleRouteMap {report} {location} {track} /></div>
+        <p class="muted small">{report.formatted_address ?? report.location_label ?? `${report.initial_latitude.toFixed(5)}, ${report.initial_longitude.toFixed(5)}`}{report.plus_code ? ` · ${report.plus_code}` : ''}{track.length ? ` · ${track.length} track ${track.length === 1 ? 'point' : 'points'}` : ''}{location ? ` · updated ${relativeTime(location.recorded_at)}` : ''}</p>
       </section>
 
       <section class="panel">
@@ -645,11 +604,12 @@
   .photo-grid{list-style:none;margin:.6rem 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:.6rem}
   .photo-grid img,.photo-skel{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block}
   .photo-grid small{color:var(--muted)}
-  .audio-list{list-style:none;margin:.6rem 0 0;padding:0;display:grid;gap:.5rem}
-  .audio-list li{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap}
-  .audio-list audio{flex:1;min-width:220px;max-width:100%}
-  .audio-skel{flex:1;height:40px;border-radius:8px}
-  .audio-list small{color:var(--muted)}
+  .audio-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.6rem 1rem}.audio-head h2{margin:0}
+  .audio-list{list-style:none;margin:.9rem 0;padding:0;display:grid;gap:.8rem}
+  .audio-list li{min-width:0;border:1px solid var(--line);border-radius:8px;padding:.9rem}
+  .audio-list li.flagged{border-color:#efc5c1}
+  .audio-when{display:flex;align-items:center;flex-wrap:wrap;gap:.3rem .7rem;margin:0 0 .8rem}.audio-ago{color:var(--muted);font-size:.84rem}
+  .audio-state{margin:.4rem 0 0;font-size:.88rem}
   .panel-title-row{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
   .jobs{list-style:none;margin:.6rem 0 0;padding:0;display:grid;gap:.5rem}
   .jobs li{display:grid;gap:.3rem;padding:.7rem .8rem;border:1px solid var(--line);border-radius:8px}
@@ -658,10 +618,6 @@
   .job-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
   .job-error{margin:0;color:#922b26;font-size:.86rem;overflow-wrap:anywhere}
   .job-summary{margin:0;font-size:.86rem;color:var(--ink-2);overflow-wrap:anywhere}
-  .audio-cues{flex-basis:100%;display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}
-  .audio-cues .chip.alert{background:var(--red-soft);color:#922b26;border-color:#efc5c1}
-  .audio-cues q{color:var(--ink);font-style:italic;overflow-wrap:anywhere}
-  .chip.lang[aria-pressed='true']{background:var(--navy);border-color:var(--navy);color:#fff}
   .dup-banner{display:flex;gap:.6rem;align-items:flex-start;background:var(--amber-soft);color:#5c3a00;border:1px solid #ecd09f;border-radius:var(--radius);padding:.75rem 1rem;margin:0 0 1rem;line-height:1.45}
   .dup-banner a{color:inherit;font-weight:750}
   .safe-banner span{flex:1}
@@ -671,29 +627,10 @@
   /* Print: the written record an officer files or hands over. Media and controls stay off paper. */
   @media print{
     :global(aside[aria-label="Sidebar"]),:global(.mobile-top),:global(.mobile-nav),:global(.toaster),
-    .back,.head-actions,.media,.casework form,.print-hide,.map-card .map-wrap,.stepper{display:none !important}
+    .back,.head-actions,.media,.print-hide,.map-card .map-wrap,.stepper{display:none !important}
     .layout{display:block}
     .panel{break-inside:avoid;box-shadow:none;border-color:#999}
   }
-  .casework form{display:grid;gap:.6rem;margin-bottom:1rem}
-  .casework .segmented{display:inline-flex;border:1px solid var(--line-strong);border-radius:9px;overflow:hidden;justify-self:start}
-  .casework .segmented label{padding:.45rem .8rem;font-weight:700;font-size:.86rem;cursor:pointer;color:var(--ink-2)}
-  .casework .segmented label.on{background:var(--navy);color:#fff}
-  .casework .segmented input{position:absolute;opacity:0;pointer-events:none}
-  .casework .segmented label:focus-within{box-shadow:var(--focus)}
-  .casework textarea{width:100%;font:inherit;padding:.65rem .75rem;border:1px solid var(--line-strong);border-radius:8px;resize:vertical;background:var(--surface);color:var(--ink)}
-  .quick{display:flex;flex-wrap:wrap;gap:.4rem}
-  .quick-label{align-self:center;color:var(--muted);font-size:.82rem;font-weight:700;margin-right:.2rem}
-  .chip{border:1px solid var(--line-strong);background:var(--surface);color:var(--ink-2);border-radius:999px;padding:.35rem .7rem;font:inherit;font-size:.82rem;font-weight:650;cursor:pointer;text-align:left}
-  .chip:hover{border-color:var(--blue);color:var(--blue)}
-  .chip:focus-visible{box-shadow:var(--focus);outline:0}
-  .compose-foot{display:flex;justify-content:space-between;align-items:center;gap:1rem}
-  .casework-list{list-style:none;margin:0;padding:0;display:grid;gap:.6rem}
-  .casework-list li{border:1px solid var(--line);border-radius:8px;padding:.6rem .75rem;background:var(--surface-2)}
-  .casework-list li.to-caller{background:var(--blue-soft);border-color:#c5dfe8}
-  .casework-list li.from-caller{background:var(--green-soft);border-color:#bfe0cf}
-  .casework-list .who{font-size:.78rem;font-weight:700;color:var(--muted)}
-  .casework-list p{margin:.2rem 0 0;white-space:pre-wrap;line-height:1.45}
   .back{display:inline-flex;align-items:center;gap:.25rem;color:var(--muted);text-decoration:none;font-weight:650;font-size:.88rem;margin-bottom:.9rem}
   .back:hover{color:var(--ink)}.flip{display:inline-flex;transform:scaleX(-1)}
   .report-head{display:flex;justify-content:space-between;align-items:flex-start;gap:1.25rem;flex-wrap:wrap;margin-bottom:1.1rem}

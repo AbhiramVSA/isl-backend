@@ -1,3 +1,6 @@
+import asyncio
+import logging
+import re
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -5,6 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.api import (
     admin,
@@ -19,11 +23,35 @@ from app.api import (
     pipelines,
     reports,
     streams,
+    system,
     transcription,
     websocket,
 )
 from app.core.config import settings
 from app.db import Base, engine
+from app.services import fcm, voice_settings
+
+# uvicorn only shows INFO lines from its own loggers.
+logger = logging.getLogger("uvicorn.error")
+
+HEALTH_DB_TIMEOUT_SECONDS = 2.0
+
+
+def log_readiness() -> None:
+    """One line on how this server is set up. No secrets."""
+    voice = voice_settings.current()
+    logger.info(
+        "Equal API ready: environment=%s cors_origins=%d audio_analysis=%s "
+        "scream_threshold=%.2f fear_threshold=%.2f distress_threshold=%.2f fcm=%s recognition=%s",
+        settings.environment,
+        len(settings.cors_origin_list),
+        "on" if voice.audio_analysis_enabled else "off",
+        voice.audio_scream_threshold,
+        voice.audio_fear_threshold,
+        voice.audio_distress_threshold,
+        "configured" if fcm.is_configured() else "unconfigured",
+        re.sub(r"//[^/]*@", "//", settings.isl_recognition_url),  # drops any user:password
+    )
 
 
 @asynccontextmanager
@@ -37,6 +65,8 @@ async def lifespan(_app: FastAPI):
     if settings.environment == "test":
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
+    await voice_settings.load()
+    log_readiness()
     yield
 
 
@@ -54,7 +84,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -109,6 +139,7 @@ for api_router in (
     officer_reports.router,
     officer_tools.router,
     pipelines.router,
+    system.router,
     offices.router,
     streams.router,
     transcription.router,
@@ -129,5 +160,12 @@ app.include_router(mobile_stream.router, prefix="/app")
 
 
 @app.get("/health", tags=["Operations"])
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> JSONResponse:
+    try:
+        # A busy pool would otherwise hold the probe for 30 seconds.
+        async with asyncio.timeout(HEALTH_DB_TIMEOUT_SECONDS), engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.error("health check: database unavailable (%s)", type(exc).__name__)
+        return JSONResponse(status_code=503, content={"status": "error", "db": "error"})
+    return JSONResponse({"status": "ok", "db": "ok"})

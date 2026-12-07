@@ -3,13 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-import httpx
 
 from app.core.config import settings
 from app.db import SessionLocal, get_db
@@ -69,10 +68,12 @@ async def get_holistic_model(
         raise HTTPException(status_code=503, detail="The landmark model is not installed.")
 
     async def body():
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            async with client.stream("GET", url) as response:
-                async for chunk in response.aiter_bytes(1 << 16):
-                    yield chunk
+        async with (
+            httpx.AsyncClient(timeout=60.0) as client,
+            client.stream("GET", url) as response,
+        ):
+            async for chunk in response.aiter_bytes(1 << 16):
+                yield chunk
 
     return StreamingResponse(
         body(),

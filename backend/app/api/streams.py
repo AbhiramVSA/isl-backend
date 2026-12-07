@@ -1,7 +1,7 @@
 import asyncio
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +11,7 @@ from app.db import get_db
 from app.dependencies import Principal, current_principal, require_officer, require_user
 from app.models import AuditLog, ReportHistory, StreamSession
 from app.schemas import StreamState
+from app.services import fcm
 from app.services.realtime import realtime_hub
 from app.services.recordings import recording_file, s3_enabled
 from app.services.reports import get_report
@@ -135,6 +136,7 @@ async def stop_recording(session: StreamSession) -> None:
 )
 async def request_video(
     public_id: str,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_officer),
     db: AsyncSession = Depends(get_db),
 ) -> StreamState:
@@ -159,6 +161,14 @@ async def request_video(
             "report_id": public_id,
             "message": "An officer is asking to see your signing by live video. Your camera will only start if you accept.",
         },
+    )
+    background.add_task(
+        fcm.notify_caller,
+        report,
+        "An officer is asking to see you live",
+        "Open Equal to answer. Your camera only starts if you accept.",
+        "live_request",
+        channel_id=fcm.EMERGENCY_ALERTS,
     )
     return StreamState(available=True, active=False, requested=True)
 

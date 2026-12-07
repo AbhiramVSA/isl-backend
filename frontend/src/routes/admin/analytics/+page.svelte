@@ -2,12 +2,14 @@
   import { onMount } from 'svelte';
   import { api, errorMessage, qs } from '$lib/api/client';
   import { auth } from '$lib/auth.svelte';
-  import { minutesLabel, type AdminOffice, type Analytics } from '$lib/types';
+  import { minutesLabel, type AdminOffice, type Analytics, type PipelineOverview } from '$lib/types';
+  import { capitalize, durationLabel } from '$lib/voice';
   import BarList from '$lib/components/BarList.svelte';
   import RequirePermission from '$lib/components/RequirePermission.svelte';
   import TrendChart from '$lib/components/TrendChart.svelte';
 
   let data = $state<Analytics | null>(null);
+  let voice = $state<PipelineOverview | null>(null);
   let offices = $state<AdminOffice[]>([]);
   let days = $state(30); let officeId = $state<number | ''>('');
   let loading = $state(true); let error = $state(''); let showTable = $state(false);
@@ -15,8 +17,15 @@
   // Priority is a state, so it wears the reserved status colours (always with its text label).
   const priorityColor: Record<string, string> = { CRITICAL: '#c63f37', HIGH: '#d78300', NORMAL: '#2a78d6' };
 
+  // Optional, and never awaited: it waits on the recognition service, which may be down.
+  async function loadVoice() {
+    const wanted = days;
+    const overview = await api<PipelineOverview>(`/officer/pipelines/overview${qs({ days: Math.min(wanted, 90) })}`).catch(() => null);
+    if (wanted === days) voice = overview;
+  }
   async function load() {
     loading = true;
+    loadVoice();
     try { data = await api<Analytics>(`/admin/analytics${qs({ days, office_id: officeId })}`); error = ''; }
     catch (e) { error = errorMessage(e, 'Analytics are unavailable.'); }
     finally { loading = false; }
@@ -80,6 +89,22 @@
       {/if}
     </div>
   {/if}
+
+  {#if voice}
+    {@const totals = voice.totals}
+    <section class="panel voice">
+      <div class="panel-head"><h2>Voice & Sign Processing</h2><a class="button ghost small" href="/voice">Open voice detection</a></div>
+      <p class="muted">All-time totals{offices.length > 1 ? ' for every office you can see; the office filter does not apply here' : ''}.</p>
+      <div class="stats">
+        <div class="stat"><span>Audio clips analysed</span><strong>{totals.audio_analyzed.toLocaleString()}</strong><small>of {totals.audio_clips.toLocaleString()} received</small></div>
+        <div class="stat" class:alert={totals.distress_24h > 0}><span>Distress alerts</span><strong>{totals.distress_alerts.toLocaleString()}</strong><small>{totals.distress_24h || 'none'} in the last 24 h</small></div>
+        <div class="stat"><span>Pipeline success rate</span><strong>{totals.done + totals.failed ? `${totals.success_rate}%` : '—'}</strong><small>audio and sign</small></div>
+        <div class="stat"><span>Avg latency</span><strong>{durationLabel(totals.avg_ms)}</strong><small>audio {durationLabel(voice.by_pipeline.audio.avg_ms)}, sign {durationLabel(voice.by_pipeline.sign.avg_ms)}</small></div>
+      </div>
+      <h3>Top distress sounds, last {voice.days} days</h3>
+      <BarList items={voice.top_sounds.slice(0, 5).map((s) => ({ key: s.label, label: capitalize(s.label), count: s.count }))} empty="No distress sounds in this period." />
+    </section>
+  {/if}
 </RequirePermission>
 
 <style>
@@ -90,6 +115,7 @@
   .panel-head{display:flex;justify-content:space-between;align-items:center}.panel-head h2{margin:0}
   .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}.two .panel{margin-bottom:0}
   .two+.panel{margin-top:1rem}
+  .voice{margin-top:1rem}.voice>p{margin:.2rem 0 .9rem;font-size:.86rem}.voice h3{font-size:.9rem;margin:0 0 .7rem}
   .compact td,.compact th{padding:.5rem .4rem}
   .hot{color:var(--red);font-weight:800}
   .table-scroll{max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:8px}

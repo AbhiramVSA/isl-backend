@@ -6,12 +6,13 @@ from collections import Counter, defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.officer_reports import STATUS_PUSH
 from app.core.permissions import Permission, permissions_for
 from app.db import get_db
 from app.dependencies import Principal, audit, require_permission
@@ -40,6 +41,7 @@ from app.schemas_admin import (
     PriorityChange,
     StatusOverride,
 )
+from app.services import fcm
 from app.services.realtime import realtime_hub
 from app.services.reports import REPORT_LOAD, get_report, report_outputs_with_transcripts
 
@@ -282,6 +284,43 @@ async def broadcast(report: Report) -> None:
     await realtime_hub.user_event(report.user_id, event)
 
 
+# What the caller's phone says when staff move a report: (title, body, channel).
+CALLER_PUSH = {
+    ReportStatus.NEW: (
+        "Your report is back in the queue",
+        "The next available officer will take it.",
+        fcm.REPORT_UPDATES,
+    ),
+    ReportStatus.ACKNOWLEDGED: STATUS_PUSH["acknowledge"],
+    ReportStatus.ASSIGNED: (
+        "An officer has your report",
+        "An officer was assigned to your report.",
+        fcm.REPORT_UPDATES,
+    ),
+    ReportStatus.RESPONDING: STATUS_PUSH["respond"],
+    ReportStatus.ARRIVED: STATUS_PUSH["arrive"],
+    ReportStatus.RESOLVED: STATUS_PUSH["resolve"],
+    ReportStatus.CANCELLED: (
+        "Report closed",
+        "Responders closed your report. Send a new one if you still need help.",
+        fcm.REPORT_UPDATES,
+    ),
+}
+
+
+def push_caller(background: BackgroundTasks, report: Report, message: ReportStatus) -> None:
+    title, body, channel = CALLER_PUSH[message]
+    background.add_task(
+        fcm.notify_caller,
+        report,
+        title,
+        body,
+        "report_status",
+        channel_id=channel,
+        extra={"status": report.status.value},
+    )
+
+
 @router.post(
     "/reports/{public_id}/assign",
     response_model=AdminReportOut,
@@ -291,6 +330,7 @@ async def assign_report(
     public_id: str,
     data: AssignRequest,
     request: Request,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_permission(Permission.REPORTS_ASSIGN)),
     db: AsyncSession = Depends(get_db),
 ) -> AdminReportOut:
@@ -357,6 +397,17 @@ async def assign_report(
     db.expire_all()
     fresh = await get_report(db, public_id)
     await broadcast(fresh)
+    if fresh.assigned_officer:
+        background.add_task(
+            fcm.notify_account,
+            fresh.assigned_officer.account_id,
+            f"{fresh.priority.value.title()} priority report assigned to you",
+            f"{fresh.reference_code or public_id[:8]}: {fresh.title or fresh.category}",
+            {"type": "report_assigned", "report_id": public_id},
+            channel_id=fcm.EMERGENCY_ALERTS,
+        )
+        # A reassigned report keeps its status, but the news for the caller is the officer.
+        push_caller(background, fresh, ReportStatus.ASSIGNED)
     return await admin_output(db, fresh)
 
 
@@ -414,6 +465,7 @@ async def override_status(
     public_id: str,
     data: StatusOverride,
     request: Request,
+    background: BackgroundTasks,
     principal: Principal = Depends(require_permission(Permission.REPORTS_OVERRIDE)),
     db: AsyncSession = Depends(get_db),
 ) -> AdminReportOut:
@@ -456,6 +508,7 @@ async def override_status(
     db.expire_all()
     fresh = await get_report(db, public_id)
     await broadcast(fresh)
+    push_caller(background, fresh, fresh.status)
     return await admin_output(db, fresh)
 
 

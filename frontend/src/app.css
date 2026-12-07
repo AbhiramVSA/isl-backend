@@ -26,6 +26,8 @@ a{color:inherit}
 .brand{display:flex;gap:.7rem;align-items:center;text-decoration:none;padding:.25rem .45rem 1.4rem}
 .seal{flex:0 0 auto;width:40px;height:40px;border-radius:50%;background:#fff;padding:2px;object-fit:contain}
 .brand-text{display:grid;line-height:1.1}.brand-text strong{font-size:1.15rem;letter-spacing:-.01em}.brand-text span{font-size:.72rem;color:#a9c3cd;font-weight:600;text-transform:uppercase;letter-spacing:.08em}
+.find{display:flex;align-items:center;gap:.65rem;min-height:38px;margin-bottom:1.1rem;padding:.45rem .7rem;border:1px solid #ffffff2e;border-radius:8px;background:#ffffff0d;color:#d3e2e8;font-size:.9rem;font-weight:600;cursor:pointer}
+.find:hover{background:#ffffff1a;color:#fff}.find kbd{margin-left:auto;font:inherit;font-size:.75rem;color:#a9c3cd}
 .nav-group{display:grid;gap:.15rem;margin-bottom:1.1rem}
 .nav-group>span{font-size:.68rem;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:#86a5b1;padding:0 .7rem .35rem}
 .nav-group a{display:flex;align-items:center;gap:.65rem;padding:.6rem .7rem;border-radius:8px;text-decoration:none;color:#d3e2e8;font-weight:600;font-size:.92rem}

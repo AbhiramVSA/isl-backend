@@ -24,6 +24,8 @@ dependencies = [
   # fine while nothing in app/ imported it.
   "httpx>=0.28",
   "boto3>=1.35",
+  # RS256 signing of the Google service-account token for FCM push.
+  "cryptography>=43",
 ]
 
 [project.optional-dependencies]
@@ -47,6 +49,8 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "app/**/*.py" }]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# Starlette's test client asks for a package this project does not use.
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]
 
 [tool.ruff]
 line-length = 100

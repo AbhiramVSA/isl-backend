@@ -45,6 +45,21 @@ def describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"[:300]
 
 
+def finished_run(
+    report: Report, pipeline: str, target: str, timing: dict[str, Any]
+) -> ReportHistory:
+    """The row for work that was done before the report existed. `timing` has `started_at`,
+    `finished_at` and `ms`."""
+    return ReportHistory(
+        report_id=report.id,
+        actor_type="SYSTEM",
+        actor_id=None,
+        event=EVENT,
+        new_status=report.status.value,
+        event_metadata={"pipeline": pipeline, "target": target, "status": "done", **timing},
+    )
+
+
 async def _update(row_id: int, changes: dict[str, Any]) -> tuple[int, str] | None:
     async with SessionLocal() as db:
         row = await db.get(ReportHistory, row_id)
